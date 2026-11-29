@@ -32,7 +32,7 @@ const path = require("path");
 const crypto = require("crypto");
 const os = require("os");
 
-const VERSION = "1.0.2";
+const VERSION = "1.0.3";
 const SELFTEST_MODE = process.argv.includes("--selftest");
 
 const HOST = process.env.CODEX_PROXY_HOST || "127.0.0.1";
@@ -53,6 +53,8 @@ const COMPACT_MAX_OUTPUT_TOKENS = Math.max(1024, Number(process.env.CODEX_COMPAC
 const COMPACT_REASONING_EFFORT = String(process.env.CODEX_COMPACT_REASONING_EFFORT || "low").toLowerCase();
 const COMPACT_REASONING_BUDGET = Math.max(0, Number(process.env.CODEX_COMPACT_REASONING_BUDGET || "0") || 0);
 const COMPACT_TASK_ANCHOR_MAX_CHARS = Math.max(2000, Math.min(20000, Number(process.env.CODEX_COMPACT_TASK_ANCHOR_MAX_CHARS || "8000") || 8000));
+const COMPACT_KV_CACHE_PRESERVE = !/^(0|false|no)$/i.test(process.env.CODEX_COMPACT_KV_CACHE_PRESERVE || "1");
+const COMPACT_MODE = String(process.env.CODEX_COMPACT_MODE || "hybrid").toLowerCase();
 const FORWARD_TOOL_PROGRESS = !/^(0|false|no)$/i.test(process.env.CODEX_FORWARD_TOOL_PROGRESS || "1");
 const PROGRESS_MAX_CHARS = Math.max(120, Number(process.env.CODEX_PROGRESS_MAX_CHARS || "1200") || 1200);
 const REASONING_BUDGET_LOW = Math.max(0, Number(process.env.CODEX_REASONING_BUDGET_LOW || "1024") || 1024);
@@ -690,46 +692,51 @@ function pruneCompactionInputHistory(body, maxCharsPerToolOutput = 3000) {
   }
 }
 
-function applyCompactionPolicy(body, limit = COMPACT_MAX_OUTPUT_TOKENS, continuity = buildCompactionContinuity(body)) {
+function applyCompactionPolicy(body, limit = COMPACT_MAX_OUTPUT_TOKENS, continuity = buildCompactionContinuity(body), options = {}) {
   if (!body || typeof body !== "object") return body;
   // Compaction is a summarization side-query, not an agentic reasoning turn.
   // Qwen3.8-27B officially supports disabling thinking per request. Keeping
   // thinking enabled here wastes output budget and can make llama.cpp return
   // an incomplete response, which Codex retries from scratch.
   body.max_output_tokens = Math.max(1024, Number(limit) || COMPACT_MAX_OUTPUT_TOKENS);
-  if (usesTemplateThinking()) {
-    body.reasoning = body.reasoning && typeof body.reasoning === "object" ? body.reasoning : {};
-    body.reasoning.effort = COMPACT_REASONING_EFFORT;
-    body.thinking_budget_tokens = COMPACT_REASONING_BUDGET;
-    body.chat_template_kwargs = body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
-      ? body.chat_template_kwargs
-      : {};
-    body.chat_template_kwargs.enable_thinking = false;
-    body.chat_template_kwargs.preserve_thinking = false;
-  } else {
-    delete body.reasoning;
-    delete body.thinking_budget_tokens;
-    if (body.chat_template_kwargs && typeof body.chat_template_kwargs === "object") {
-      delete body.chat_template_kwargs.enable_thinking;
-      delete body.chat_template_kwargs.preserve_thinking;
-      if (!Object.keys(body.chat_template_kwargs).length) delete body.chat_template_kwargs;
-    }
-  }
   body.tool_choice = "none";
   body.parallel_tool_calls = false;
-  pruneCompactionInputHistory(body);
   const anchor = compactionContinuityPrompt(continuity);
   const contract = `COMPACTION OUTPUT CONTRACT: Return only a dense Russian checkpoint. The first line must be # CONTEXT CHECKPOINT SUMMARY. Use Markdown headings in this exact order: CURRENT TASK, WORK COMPLETED, DECISIONS AND CONSTRAINTS, STATE SNAPSHOT, OPEN ISSUES, PARKED TASKS, NEXT ACTION. Every heading is mandatory; write '- Нет.' when empty. CRITICAL REQUIREMENT: Review the entire preceding history carefully. List ALL steps that were already implemented, edited, or tested under WORK COMPLETED. NEVER list completed tasks or already applied patches in OPEN ISSUES or NEXT ACTION. Under CURRENT TASK, preserve the authoritative continuity anchor below instead of reviving an older task. Under NEXT ACTION, resume the active plan below when it exists. Target 1200-1800 tokens, start NEXT ACTION before token 2000, and finish it with a complete sentence.${anchor ? `\n\n${anchor}` : ""}`;
-  const instructions = typeof body.instructions === "string" ? body.instructions.trim() : "";
-  if (!instructions.includes("COMPACTION OUTPUT CONTRACT:")) {
-    body.instructions = instructions ? `${instructions}\n\n${contract}` : contract;
+
+  const preserveKv = Boolean(options.preserveKvCache ?? (COMPACT_KV_CACHE_PRESERVE && !SELFTEST_MODE));
+
+  if (!preserveKv) {
+    if (usesTemplateThinking()) {
+      body.reasoning = body.reasoning && typeof body.reasoning === "object" ? body.reasoning : {};
+      body.reasoning.effort = COMPACT_REASONING_EFFORT;
+      body.thinking_budget_tokens = COMPACT_REASONING_BUDGET;
+      body.chat_template_kwargs = body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
+        ? body.chat_template_kwargs
+        : {};
+      body.chat_template_kwargs.enable_thinking = false;
+      body.chat_template_kwargs.preserve_thinking = false;
+    } else {
+      delete body.reasoning;
+      delete body.thinking_budget_tokens;
+      if (body.chat_template_kwargs && typeof body.chat_template_kwargs === "object") {
+        delete body.chat_template_kwargs.enable_thinking;
+        delete body.chat_template_kwargs.preserve_thinking;
+        if (!Object.keys(body.chat_template_kwargs).length) delete body.chat_template_kwargs;
+      }
+    }
+    pruneCompactionInputHistory(body);
+    const instructions = typeof body.instructions === "string" ? body.instructions.trim() : "";
+    if (!instructions.includes("COMPACTION OUTPUT CONTRACT:")) {
+      body.instructions = instructions ? `${instructions}\n\n${contract}` : contract;
+    }
   }
 
   // Also replace/augment the trailing user compaction prompt with the strict instruction
   if (Array.isArray(body.input) && body.input.length) {
     const lastItem = body.input[body.input.length - 1];
     if (isUserMessageItem(lastItem)) {
-      const explicitPrompt = `Выполняется КОМПАКЦИЯ КОНТЕКСТА. Создай структурированный # CONTEXT CHECKPOINT SUMMARY на русском языке.\nВНИМАНИЕ: Все шаги, которые уже были выполнены или протестированы в диалоге выше, ОБЯЗАТЕЛЬНО запиши в '## WORK COMPLETED'. Ни в коем случае не повторяй их в '## NEXT ACTION' или '## OPEN ISSUES'. В '## CURRENT TASK' сохрани активную задачу из AUTHORITATIVE CONTINUITY ANCHOR, не возвращайся к старой задаче. В '## NEXT ACTION' продолжи активный план из anchor, если он присутствует.${anchor ? `\n\n${anchor}` : ""}`;
+      const explicitPrompt = `${preserveKv ? `${contract}\n\n` : ""}Выполняется КОМПАКЦИЯ КОНТЕКСТА. Создай структурированный # CONTEXT CHECKPOINT SUMMARY на русском языке.\nВНИМАНИЕ: Все шаги, которые уже были выполнены или протестированы в диалоге выше, ОБЯЗАТЕЛЬНО запиши в '## WORK COMPLETED'. Ни в коем случае не повторяй их в '## NEXT ACTION' или '## OPEN ISSUES'. В '## CURRENT TASK' сохрани активную задачу из AUTHORITATIVE CONTINUITY ANCHOR, не возвращайся к старой задаче. В '## NEXT ACTION' продолжи активный план из anchor, если он присутствует.${anchor ? `\n\n${anchor}` : ""}`;
       if (typeof lastItem.content === "string") {
         lastItem.content = explicitPrompt;
       } else if (Array.isArray(lastItem.content)) {
@@ -1807,6 +1814,36 @@ function buildCompactionRecoverySummary(body) {
   return enforceCompactionContinuity(summary, continuity);
 }
 
+function prepareFastCompactionBody(body, continuity) {
+  if (!body || !Array.isArray(body.input) || body.input.length < 4) return;
+  const estTokens = estimateTokensForBody(body);
+  if (estTokens < 4000) return;
+
+  const baselineSummary = buildCompactionRecoverySummary(body);
+  const items = body.input;
+  const lastItem = items[items.length - 1];
+
+  const tail = [];
+  for (let i = items.length - 2; i >= 0 && tail.length < 6; i--) {
+    const it = clone(items[i]);
+    if (!it || it.type === "reasoning") continue;
+    if (it.type === "function_call_output" || it.type === "custom_tool_call_output") {
+      if (typeof it.output === "string" && it.output.length > 1200) {
+        it.output = it.output.slice(0, 500) + "\n...[output truncated for summary]...\n" + it.output.slice(-500);
+      }
+    }
+    tail.unshift(it);
+  }
+
+  const factMessage = {
+    role: "user",
+    content: `[СТРУКТУРИРОВАННАЯ ВЫЖИМКА ПРЕДЫДУЩЕЙ ЧАСТИ ДИАЛОГА]:\n${baselineSummary}\n\nНиже приведены последние действия перед сжатием:`
+  };
+
+  body.input = [factMessage, ...tail, lastItem];
+  diag(`FAST_COMPACTION_INPUT compressed_from=${estTokens} to~=${estimateTokensForBody(body)} items=${body.input.length}`);
+}
+
 function approxTextTokens(text) {
   if (typeof text !== "string" || !text) return 0;
   // Conservative tokenizer-free estimate for mixed English/code/Russian text.
@@ -2367,7 +2404,10 @@ function prepareRequest(original) {
   if (!SELFTEST_MODE && Array.isArray(body.input)) {
     const nCtx = effectiveNCtx();
     const estTokens = estimateTokensForBody(body);
-    if (estTokens >= Math.floor(nCtx * 0.90)) {
+    const isCompaction = isCompactionRequest(body);
+    const compactSafetyMargin = COMPACT_MAX_OUTPUT_TOKENS + 1024;
+    const skipPruneForCompact = isCompaction && COMPACT_KV_CACHE_PRESERVE && (estTokens + compactSafetyMargin <= nCtx);
+    if (!skipPruneForCompact && estTokens >= Math.floor(nCtx * 0.90)) {
       const targetCharMax = estTokens >= Math.floor(nCtx * 0.95) ? 1200 : 2500;
       let prePruned = 0;
       for (let i = 0; i < Math.max(0, body.input.length - 4); i++) {
@@ -3457,8 +3497,47 @@ function createServer() {
           }
 
           if (requestMeta.isCompaction) {
-            applyCompactionPolicy(prepared.body, COMPACT_MAX_OUTPUT_TOKENS, requestMeta.compactionContinuity);
-            diag(`COMPACTION policy max_output_tokens=${COMPACT_MAX_OUTPUT_TOKENS} reasoning=${COMPACT_REASONING_EFFORT} thinking_budget=${COMPACT_REASONING_BUDGET}`);
+            if (COMPACT_MODE === "instant" && !SELFTEST_MODE) {
+              const recoveryText = requestMeta.recoverySummary || buildCompactionRecoverySummary(prepared.body);
+              updateCheckpointSummary(requestMeta.checkpointPath, recoveryText, { input_tokens: 100, output_tokens: Math.ceil(recoveryText.length / 3) });
+              diag(`INSTANT_COMPACTION generated text_len=${recoveryText.length}`);
+              const respId = `resp_instant_compact_${Date.now()}`;
+              const msgId = `msg_instant_${Date.now()}`;
+              const wantsSse = String(req.headers.accept || "").includes("text/event-stream") || /"stream"\s*:\s*true/i.test(decoded.toString("utf8", 0, 500));
+              if (wantsSse) {
+                res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", "connection": "close" });
+                const events = [
+                  `data: ${JSON.stringify({ type: "response.created", response: { id: respId, status: "in_progress", output: [] } })}\n\n`,
+                  `data: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { id: msgId, type: "message", status: "in_progress", role: "assistant", content: [] } })}\n\n`,
+                  `data: ${JSON.stringify({ type: "response.output_text.delta", item_id: msgId, output_index: 0, content_index: 0, delta: recoveryText })}\n\n`,
+                  `data: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { id: msgId, type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: recoveryText, annotations: [] }] } })}\n\n`,
+                  `data: ${JSON.stringify({ type: "response.completed", response: { id: respId, status: "completed", output: [{ id: msgId, type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: recoveryText, annotations: [] }] }], usage: { input_tokens: 100, output_tokens: Math.ceil(recoveryText.length / 3), total_tokens: 100 + Math.ceil(recoveryText.length / 3) } } })}\n\n`,
+                  `data: [DONE]\n\n`
+                ];
+                for (const e of events) res.write(e);
+                res.end();
+                return;
+              } else {
+                const respObj = {
+                  id: respId,
+                  object: "response",
+                  status: "completed",
+                  output: [{ id: msgId, type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: recoveryText }] }],
+                  usage: { input_tokens: 100, output_tokens: Math.ceil(recoveryText.length / 3), total_tokens: 100 + Math.ceil(recoveryText.length / 3) }
+                };
+                const payload = Buffer.from(JSON.stringify(respObj));
+                res.writeHead(200, { "content-type": "application/json", "content-length": String(payload.length), "connection": "close" });
+                res.end(payload);
+                return;
+              }
+            }
+
+            if (COMPACT_MODE !== "full") {
+              prepareFastCompactionBody(prepared.body, requestMeta.compactionContinuity);
+            }
+            const preserveKv = COMPACT_KV_CACHE_PRESERVE && !SELFTEST_MODE;
+            applyCompactionPolicy(prepared.body, COMPACT_MAX_OUTPUT_TOKENS, requestMeta.compactionContinuity, { preserveKvCache: preserveKv });
+            diag(`COMPACTION policy mode=${COMPACT_MODE} max_output_tokens=${COMPACT_MAX_OUTPUT_TOKENS} reasoning=${COMPACT_REASONING_EFFORT} thinking_budget=${COMPACT_REASONING_BUDGET} kv_cache_preserve=${preserveKv ? 1 : 0}`);
           } else if (prepared.postCompactPruning?.foundSummary) {
             const checkpoint = checkpointForRequest(prepared.body, requestMeta.cacheKey, parsed.model);
             if (checkpoint && appendCheckpointHint(prepared.body, checkpoint)) {
@@ -4841,6 +4920,33 @@ function selftest() {
   }
   if (compactCapped.historyRepairs.length !== 1 || compactCapped.body.input[0].arguments !== "{}") {
     throw new Error("malformed historical function call repair failed");
+  }
+  const kvProbe = {
+    instructions: "STABLE SYSTEM PREFIX",
+    input: [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "world" },
+      { role: "user", content: [{ type: "input_text", text: "You are performing a CONTEXT CHECKPOINT COMPACTION." }] }
+    ]
+  };
+  applyCompactionPolicy(kvProbe, 4096, null, { preserveKvCache: true });
+  if (kvProbe.instructions !== "STABLE SYSTEM PREFIX") {
+    throw new Error("KV cache preservation altered instructions prefix");
+  }
+  if (!messageContentText(kvProbe.input[2].content).includes("COMPACTION OUTPUT CONTRACT:")) {
+    throw new Error("KV cache preservation failed to append contract into tail message");
+  }
+  const largeHistoryProbe = {
+    input: [
+      { role: "user", content: "Init project" },
+      ...Array.from({ length: 20 }, (_, i) => ({ type: "function_call_output", call_id: `c_${i}`, output: `Long output `.repeat(150) })),
+      { role: "user", content: [{ type: "input_text", text: "You are performing a CONTEXT CHECKPOINT COMPACTION." }] }
+    ]
+  };
+  const beforeLen = largeHistoryProbe.input.length;
+  prepareFastCompactionBody(largeHistoryProbe);
+  if (largeHistoryProbe.input.length >= beforeLen || !messageContentText(largeHistoryProbe.input[0].content).includes("СТРУКТУРИРОВАННАЯ ВЫЖИМКА")) {
+    throw new Error("prepareFastCompactionBody failed to compress large history");
   }
 
   const mixedInstructions = prepareRequest({
