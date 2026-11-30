@@ -1751,13 +1751,13 @@ function enforceCompactionContinuity(text, continuity) {
   const overlap = [...taskTokens].filter(token => generatedTokens.has(token)).length;
   const sameTask = overlap >= 2 && overlap / Math.max(1, Math.min(taskTokens.size, generatedTokens.size)) >= 0.5;
   const candidateNext = metrics.sections.get("NEXT ACTION") || "";
-  const isGenericNext = !candidateNext || /Молча восстановить состояние|Сверить рабочую директорию|ближайшего незавершённого шага/i.test(candidateNext);
+  const isGenericNext = !candidateNext || /Молча восстановить состояние|Сверить рабочую директорию|ближайшего незавершённого шага|Сформулировать конкретный следующий шаг/i.test(candidateNext);
   let next = candidateNext;
   if (!sameTask || isGenericNext) {
     if (continuity.activeStep) {
       next = `- Продолжить активный план с шага: ${memorySanitize(continuity.activeStep, 1200)} Не возвращаться к более старой задаче.`;
     } else if (continuity.task) {
-      next = `- Сосредоточиться на активной задаче пользователя: ${memorySanitize(continuity.task, 500)}. Не начинать повторные долгие сборки или фоновые проверки без явного запроса.`;
+      next = `- Сосредоточиться на активной задаче пользователя: ${memorySanitize(continuity.task, 500)}. Опираться на последние подтверждённые находки и не начинать исследование заново.`;
     }
   }
   const sections = new Map(metrics.sections);
@@ -1820,6 +1820,30 @@ function cleanRecoveryText(text, limit = 4000) {
     .slice(0, limit);
 }
 
+function extractRecentProgressSummary(body) {
+  const windowItems = compactionHistoryWindow(body);
+  const progressLines = [];
+  for (const item of windowItems) {
+    if (!item) continue;
+    if (item.role === "assistant" && item.content) {
+      const text = typeof item.content === "string"
+        ? item.content
+        : Array.isArray(item.content)
+          ? item.content.map(c => c?.text || "").join(" ")
+          : "";
+      const clean = text.replace(/<[^>]+>/g, "").trim();
+      if (clean && !clean.startsWith("# CONTEXT CHECKPOINT") && clean.length > 20 && clean.length < 500) {
+        progressLines.push(clean.replace(/\s+/g, " "));
+      }
+    } else if (item.name === "apply_patch" || (item.type === "custom_tool_call" && item.name === "apply_patch")) {
+      const patch = String(item.input || item.arguments || "");
+      const m = patch.match(/Update File:\s*([^\r\n]+)/);
+      if (m) progressLines.push(`Применён патч к файлу: ${m[1].trim()}`);
+    }
+  }
+  return progressLines.slice(-10);
+}
+
 function buildCompactionRecoverySummary(body) {
   const items = Array.isArray(body?.input) ? body.input : [];
   const continuity = buildCompactionContinuity(body);
@@ -1849,6 +1873,20 @@ function buildCompactionRecoverySummary(body) {
     return `${item.role || item.type || "item"}: ${cleanRecoveryText(text, 500)}`;
   }).filter(Boolean).slice(-12);
   const snapshot = recent.length ? recent.map(value => `- ${value}`).join("\n") : "- Свежий хвост истории отсутствует; использовать cold memory и состояние рабочей директории.";
+  const recentProgress = extractRecentProgressSummary(body);
+  const oldWork = old.sections.get("WORK COMPLETED") || "";
+  let workCompletedText = oldWork || "- Выполненные шаги необходимо подтвердить по свежему хвосту истории, Git и cold memory.";
+  if (recentProgress.length) {
+    const isNewTask = continuity.task && old.sections.get("CURRENT TASK") && 
+      !old.sections.get("CURRENT TASK").toLowerCase().includes(continuity.task.slice(0, 30).toLowerCase());
+    const freshSection = [
+      isNewTask ? "- Подтверждённый прогресс по текущей задаче:" : "- Последние подтверждённые находки и действия текущей итерации:",
+      ...recentProgress.map(line => `  - ${line}`)
+    ].join("\n");
+    workCompletedText = isNewTask && oldWork 
+      ? `${freshSection}\n\n- Предыдущая выполненная работа:\n${oldWork}` 
+      : `${workCompletedText}\n\n${freshSection}`;
+  }
   const summary = [
     "# CONTEXT CHECKPOINT SUMMARY",
     "",
@@ -1856,7 +1894,7 @@ function buildCompactionRecoverySummary(body) {
     `- ${task}`,
     "",
     "## WORK COMPLETED",
-    old.sections.get("WORK COMPLETED") || "- Выполненные шаги необходимо подтвердить по свежему хвосту истории, Git и cold memory.",
+    workCompletedText,
     "",
     "## DECISIONS AND CONSTRAINTS",
     "- Отвечать пользователю на русском языке.",
@@ -1888,7 +1926,7 @@ function prepareFastCompactionBody(body, continuity) {
   const baselineSummary = buildCompactionRecoverySummary(body);
   const cleanBaseline = baselineSummary
     .replace(/- Модель не вернула валидный свежий checkpoint[^\n]*\n?/g, "")
-    .replace(/## NEXT ACTION\s*\n- [^\n]*/g, `## NEXT ACTION\n- Сформулировать конкретный следующий шаг по активной задаче: ${continuity?.task ? memorySanitize(continuity.task, 200) : "продолжить работу по запросу"}`);
+    .replace(/## NEXT ACTION\s*\n- [^\n]*/g, `## NEXT ACTION\n- Продолжить решение активной задачи: ${continuity?.task ? memorySanitize(continuity.task, 200) : "продолжить работу по запросу"}. Опираться на последние найденные факты и не начинать исследование заново.`);
   const items = body.input;
   const lastItem = items[items.length - 1];
 
