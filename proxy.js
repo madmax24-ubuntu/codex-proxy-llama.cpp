@@ -706,25 +706,26 @@ function applyCompactionPolicy(body, limit = COMPACT_MAX_OUTPUT_TOKENS, continui
 
   const preserveKv = Boolean(options.preserveKvCache ?? (COMPACT_KV_CACHE_PRESERVE && !SELFTEST_MODE));
 
-  if (!preserveKv) {
-    if (usesTemplateThinking()) {
-      body.reasoning = body.reasoning && typeof body.reasoning === "object" ? body.reasoning : {};
-      body.reasoning.effort = COMPACT_REASONING_EFFORT;
-      body.thinking_budget_tokens = COMPACT_REASONING_BUDGET;
-      body.chat_template_kwargs = body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
-        ? body.chat_template_kwargs
-        : {};
-      body.chat_template_kwargs.enable_thinking = false;
-      body.chat_template_kwargs.preserve_thinking = false;
-    } else {
-      delete body.reasoning;
-      delete body.thinking_budget_tokens;
-      if (body.chat_template_kwargs && typeof body.chat_template_kwargs === "object") {
-        delete body.chat_template_kwargs.enable_thinking;
-        delete body.chat_template_kwargs.preserve_thinking;
-        if (!Object.keys(body.chat_template_kwargs).length) delete body.chat_template_kwargs;
-      }
+  if (usesTemplateThinking()) {
+    body.reasoning = body.reasoning && typeof body.reasoning === "object" ? body.reasoning : {};
+    body.reasoning.effort = COMPACT_REASONING_EFFORT;
+    body.thinking_budget_tokens = COMPACT_REASONING_BUDGET;
+    body.chat_template_kwargs = body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
+      ? body.chat_template_kwargs
+      : {};
+    body.chat_template_kwargs.enable_thinking = false;
+    body.chat_template_kwargs.preserve_thinking = false;
+  } else {
+    delete body.reasoning;
+    delete body.thinking_budget_tokens;
+    if (body.chat_template_kwargs && typeof body.chat_template_kwargs === "object") {
+      delete body.chat_template_kwargs.enable_thinking;
+      delete body.chat_template_kwargs.preserve_thinking;
+      if (!Object.keys(body.chat_template_kwargs).length) delete body.chat_template_kwargs;
     }
+  }
+
+  if (!preserveKv) {
     pruneCompactionInputHistory(body);
     const instructions = typeof body.instructions === "string" ? body.instructions.trim() : "";
     if (!instructions.includes("COMPACTION OUTPUT CONTRACT:")) {
@@ -1526,6 +1527,52 @@ function scopedMaintenanceUpdate(text) {
   return `${value}\n[SCOPE: удаление относится только к записи/индексу проекта в Codebase Memory. Не удалять каталог или файлы с диска.]`;
 }
 
+function scrubCompactionMeta(text) {
+  if (!text || typeof text !== "string") return "";
+  const lines = text.split(/\r?\n/);
+  const cleaned = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      cleaned.push("");
+      continue;
+    }
+    if (/^(?:let me draft|wait\s*[-—:]|the (?:anchor|instructions?|contract) (?:says?|requires?)|выполняется компакц|authoritative continuity|i will draft|let's draft|let me think|thinking process)/i.test(line)) continue;
+    if (/^(?:внимание:|критическ(?:ое|ие) требован|list all steps|never list completed|target \d+-\d+ tokens|under next action|under current task)/i.test(line)) continue;
+    if (/^(?:now i have a grasp|with this, i've been able to confirm|alright, let's get started)/i.test(line)) continue;
+    cleaned.push(rawLine);
+  }
+  return cleaned.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function extractEnvironmentCwd(body) {
+  const sources = [body?.instructions, ...(Array.isArray(body?.input) ? body.input.map(i => messageContentText(i?.content)) : [])];
+  for (const src of sources) {
+    if (!src || typeof src !== "string") continue;
+    const m = src.match(/<cwd>([^<]+)<\/cwd>/i);
+    if (m && m[1].trim()) return m[1].trim();
+  }
+  return "";
+}
+
+function extractReferencedPaths(body) {
+  const paths = new Set();
+  const items = Array.isArray(body?.input) ? body.input : [];
+  for (const item of items) {
+    if (!item) continue;
+    const raw = typeof item.arguments === "string" ? item.arguments : (typeof item.output === "string" ? item.output : messageContentText(item.content));
+    if (!raw) continue;
+    const matches = raw.match(/[a-zA-Z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\\/:*?"<>|\r\n]*/g) || [];
+    for (const p of matches) {
+      const norm = p.trim().replace(/[.,;:)]}>]+$/, "");
+      if (norm.length >= 8 && !norm.includes("WindowsApps") && !norm.includes("AppData\\Local\\Temp") && !norm.includes("node_modules")) {
+        paths.add(norm);
+      }
+    }
+  }
+  return [...paths].slice(0, 10);
+}
+
 function compactionTextMetrics(text) {
   const clean = typeof text === "string" ? text.trim() : "";
   const canonical = clean.replace(/^#{1,6}\s*/, "");
@@ -1538,7 +1585,7 @@ function compactionTextMetrics(text) {
   for (let i = 0; i < matches.length; i++) {
     const start = matches[i].index + matches[i][0].length;
     const end = i + 1 < matches.length ? matches[i + 1].index : clean.length;
-    const value = clean.slice(start, end).trim();
+    const value = scrubCompactionMeta(clean.slice(start, end).trim());
     if (!sections.has(found[i]) && value) sections.set(found[i], value);
   }
   const ordered = found.length === COMPACTION_REQUIRED_HEADINGS.length &&
@@ -1632,7 +1679,9 @@ function buildCompactionContinuity(body) {
     latestUpdate: latest && latest.index !== task?.index ? memorySanitize(latest.text, 1600) : "",
     temporaryUpdate,
     plan: plan?.steps || [],
-    activeStep: activeStep?.step || ""
+    activeStep: activeStep?.step || "",
+    cwd: extractEnvironmentCwd(body),
+    referencedPaths: extractReferencedPaths(body)
   };
 }
 
@@ -1681,19 +1730,36 @@ function enforceCompactionContinuity(text, continuity) {
     continuity.plan.length ? `- ACTIVE PLAN:\n${continuity.plan.map(step => `  - [${step.status || "pending"}] ${memorySanitize(step.step, 1000)}`).join("\n")}` : "",
     safeGeneratedTask && !safeGeneratedTask.includes(continuity.task) ? `- COMPACTED TASK DETAILS: ${safeGeneratedTask}` : ""
   ].filter(Boolean).join("\n");
+  const existingSnapshot = metrics.sections.get("STATE SNAPSHOT") || "";
+  const envAdditions = [];
+  if (continuity.cwd && !existingSnapshot.includes(continuity.cwd)) {
+    envAdditions.push(`- ACTIVE WORKSPACE CWD: ${continuity.cwd}`);
+  }
+  if (continuity.referencedPaths && continuity.referencedPaths.length) {
+    const pathsToAdd = continuity.referencedPaths.filter(p => !existingSnapshot.includes(p)).slice(0, 4);
+    if (pathsToAdd.length) {
+      envAdditions.push(`- RECENT REFERENCED PATHS: ${pathsToAdd.join(", ")}`);
+    }
+  }
   const snapshot = [
-    metrics.sections.get("STATE SNAPSHOT"),
+    existingSnapshot,
+    ...envAdditions,
     "- PROXY CONTINUITY GUARD: CURRENT TASK preserves the user request. ACTIVE PLAN is the last recorded plan and may lag behind tool results. Resolve contradictions using successful task-specific evidence; do not repeat completed discovery or assume a pending implementation is finished."
   ].filter(Boolean).join("\n");
   const taskTokens = continuityTokens(continuity.task);
   const generatedTokens = continuityTokens(generatedTask);
   const overlap = [...taskTokens].filter(token => generatedTokens.has(token)).length;
   const sameTask = overlap >= 2 && overlap / Math.max(1, Math.min(taskTokens.size, generatedTokens.size)) >= 0.5;
-  const next = sameTask && metrics.sections.get("NEXT ACTION")
-    ? metrics.sections.get("NEXT ACTION")
-    : continuity.activeStep
-      ? `- Продолжить активный план с шага: ${memorySanitize(continuity.activeStep, 1200)} Не возвращаться к более старой задаче.`
-      : metrics.sections.get("NEXT ACTION");
+  const candidateNext = metrics.sections.get("NEXT ACTION") || "";
+  const isGenericNext = !candidateNext || /Молча восстановить состояние|Сверить рабочую директорию|ближайшего незавершённого шага/i.test(candidateNext);
+  let next = candidateNext;
+  if (!sameTask || isGenericNext) {
+    if (continuity.activeStep) {
+      next = `- Продолжить активный план с шага: ${memorySanitize(continuity.activeStep, 1200)} Не возвращаться к более старой задаче.`;
+    } else if (continuity.task) {
+      next = `- Сосредоточиться на активной задаче пользователя: ${memorySanitize(continuity.task, 500)}. Не начинать повторные долгие сборки или фоновые проверки без явного запроса.`;
+    }
+  }
   const sections = new Map(metrics.sections);
   sections.set("CURRENT TASK", current);
   sections.set("STATE SNAPSHOT", snapshot);
@@ -1820,6 +1886,9 @@ function prepareFastCompactionBody(body, continuity) {
   if (estTokens < 4000) return;
 
   const baselineSummary = buildCompactionRecoverySummary(body);
+  const cleanBaseline = baselineSummary
+    .replace(/- Модель не вернула валидный свежий checkpoint[^\n]*\n?/g, "")
+    .replace(/## NEXT ACTION\s*\n- [^\n]*/g, `## NEXT ACTION\n- Сформулировать конкретный следующий шаг по активной задаче: ${continuity?.task ? memorySanitize(continuity.task, 200) : "продолжить работу по запросу"}`);
   const items = body.input;
   const lastItem = items[items.length - 1];
 
@@ -1837,7 +1906,7 @@ function prepareFastCompactionBody(body, continuity) {
 
   const factMessage = {
     role: "user",
-    content: `[СТРУКТУРИРОВАННАЯ ВЫЖИМКА ПРЕДЫДУЩЕЙ ЧАСТИ ДИАЛОГА]:\n${baselineSummary}\n\nНиже приведены последние действия перед сжатием:`
+    content: `[СТРУКТУРИРОВАННАЯ ВЫЖИМКА ПРЕДЫДУЩЕЙ ЧАСТИ ДИАЛОГА]:\n${cleanBaseline}\n\nНиже приведены последние действия перед сжатием:`
   };
 
   body.input = [factMessage, ...tail, lastItem];
@@ -1939,6 +2008,15 @@ function prunePreCompactionHistory(body) {
     const text = messageContentText(item?.content);
     if ((role === "system" || role === "developer" || isAgentsInstructionEnvelope(text)) && text) {
       preservedInstructions.push(text);
+    } else if (text) {
+      const envMatch = text.match(/<environment_context>[\s\S]*?<\/environment_context>/i);
+      if (envMatch && !preservedInstructions.some(p => p.includes(envMatch[0]))) {
+        preservedInstructions.push(envMatch[0]);
+      }
+      const collabMatch = text.match(/<collaboration_mode>[\s\S]*?<\/collaboration_mode>/i);
+      if (collabMatch && !preservedInstructions.some(p => p.includes(collabMatch[0]))) {
+        preservedInstructions.push(collabMatch[0]);
+      }
     }
   }
   if (preservedInstructions.length) {
@@ -2057,6 +2135,10 @@ function appendPostCompactContinuationRule(body) {
 - Before the first post-compaction action, use the checkpoint CURRENT TASK/WORK COMPLETED/NEXT ACTION and the injected EPISODIC KNOWLEDGE; do not rediscover the whole task or repeatedly query the memory store.
 - For source-code work, the first discovery action after compaction MUST be exactly one matching Codebase Memory graph call. Only after its result is insufficient may you read a precise file range with shell.
 - If the same file, symbol, command, or MCP query was already executed and produced no new result, do not repeat it; choose a different targeted check or report the concrete blocker.
+- WINDOWS POWERSHELL / EXEC_COMMAND WARNING:
+  \`exec_command\` runs directly in Windows PowerShell. NEVER nest \`powershell -NoProfile -Command "..."\` with double quotes around \`$_\` or scriptblocks (e.g. \`Where-Object {\$_.ProcessName}\`), because the outer shell strips \`$_\`, causing parser errors. Run PowerShell cmdlets directly (e.g. \`Get-Process | Where-Object {\$_.ProcessName -match 'victory'}\`), use single quotes for scriptblocks, or write helper commands to a \`.ps1\` file.
+- ABSOLUTE PATHS ONLY:
+  All workspace files, scripts, logs, and executables exist at the full absolute paths recorded in STATE SNAPSHOT and WORK COMPLETED. Never guess relative paths or run blind recursive searches across user profile directories.
 - Continue from NEXT ACTION when consistent with the latest user request and tool results. Resolve contradictions with a targeted check, never a full restart of discovery. Reply to the user in Russian, including progress messages. Tool names and code remain unchanged.`;
   const instructions = String(body.instructions || "").trim();
   if (instructions.includes(marker)) return false;
