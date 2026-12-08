@@ -31,8 +31,11 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const os = require("os");
+const { createSkillCatalog, findSkillHint } = require("./local_skill_catalog");
+const { ProjectJournal, projectKey } = require("./project_journal");
+const getLocalSkillCatalog = createSkillCatalog(process.env.CODEX_HOME || __dirname);
 
-const VERSION = "1.0.3";
+const VERSION = "1.0.4";
 const SELFTEST_MODE = process.argv.includes("--selftest");
 
 const HOST = process.env.CODEX_PROXY_HOST || "127.0.0.1";
@@ -49,7 +52,7 @@ const POST_COMPACT_SOURCE_TOTAL_CHARS = Math.max(0, Number(process.env.CODEX_POS
 const POST_COMPACT_PRUNE_TRIGGER_TOKENS = Math.max(1000, Number(process.env.CODEX_POST_COMPACT_PRUNE_TRIGGER_TOKENS || "112000") || 112000);
 const POST_COMPACT_TOOL_OUTPUT_KEEP_RECENT = Math.max(1, Math.min(8, Number(process.env.CODEX_POST_COMPACT_TOOL_OUTPUT_KEEP_RECENT || "2") || 2));
 const ENABLE_POST_COMPACT_TOOL_PRUNE = !/^(0|false|no)$/i.test(process.env.CODEX_ENABLE_POST_COMPACT_TOOL_PRUNE || "0");
-const COMPACT_MAX_OUTPUT_TOKENS = Math.max(1024, Number(process.env.CODEX_COMPACT_MAX_OUTPUT_TOKENS || "4096") || 4096);
+const COMPACT_MAX_OUTPUT_TOKENS = Math.max(1024, Number(process.env.CODEX_COMPACT_MAX_OUTPUT_TOKENS || "6144") || 6144);
 const COMPACT_REASONING_EFFORT = String(process.env.CODEX_COMPACT_REASONING_EFFORT || "low").toLowerCase();
 const COMPACT_REASONING_BUDGET = Math.max(0, Number(process.env.CODEX_COMPACT_REASONING_BUDGET || "0") || 0);
 const COMPACT_TASK_ANCHOR_MAX_CHARS = Math.max(2000, Math.min(20000, Number(process.env.CODEX_COMPACT_TASK_ANCHOR_MAX_CHARS || "8000") || 8000));
@@ -291,9 +294,12 @@ const DOWNSTREAM_HEARTBEAT_MS = Math.max(50, Number(process.env.CODEX_DOWNSTREAM
 const REPEAT_GUARD_THRESHOLD = Math.max(2, Math.min(10, Number(process.env.CODEX_REPEAT_GUARD_THRESHOLD || "3") || 3));
 const CHECKPOINT_DIR = process.env.CODEX_CHECKPOINT_DIR || path.join(__dirname, "checkpoints");
 const MEMORY_DIR = process.env.CODEX_MEMORY_DIR || path.join(__dirname, "memory");
+const PROJECT_JOURNAL = new ProjectJournal(path.join(MEMORY_DIR, "projects"));
 const MEMORY_MAX_ITEMS = Math.max(1, Math.min(4, Number(process.env.CODEX_MEMORY_MAX_ITEMS || "1") || 1));
 const MEMORY_MAX_CHARS = Math.max(200, Math.min(2000, Number(process.env.CODEX_MEMORY_MAX_CHARS || "500") || 500));
 const MEMORY_ENABLED = !/^(0|false|no)$/i.test(process.env.CODEX_MEMORY_ENABLED || "1");
+const PROJECT_JOURNAL_ENABLED = process.env.CODEX_PROJECT_JOURNAL === undefined
+  ? MEMORY_ENABLED : /^(?:1|true|yes)$/i.test(process.env.CODEX_PROJECT_JOURNAL);
 const MEMORY_BACKEND = String(process.env.CODEX_MEMORY_BACKEND || "json").toLowerCase();
 const CHECKPOINT_BY_KEY = new Map();
 const CHECKPOINT_BY_SUMMARY = new Map();
@@ -562,9 +568,12 @@ function updateCheckpointSummary(file, summary, usage) {
     obj.compact_summary = typeof summary === "string" ? summary : "";
     obj.usage = usage || null;
     obj.completed_at = new Date().toISOString();
-    fs.writeFileSync(file, JSON.stringify(obj, null, 2), "utf8");
+    const temporary = `${file}.tmp`;
+    fs.writeFileSync(temporary, JSON.stringify(obj, null, 2), "utf8");
+    fs.renameSync(temporary, file);
     const hash = checkpointSummaryHash(summary);
     if (hash) CHECKPOINT_BY_SUMMARY.set(hash, file);
+    if (obj.payload?.continuity) rememberProjectCheckpoint(obj.payload, summary);
   } catch (err) {
     diag(`CHECKPOINT update failed error=${err.message}`);
   }
@@ -599,7 +608,10 @@ function checkpointSummaryText(text) {
   const source = String(text || "");
   const match = source.match(/^#{0,6}\s*CONTEXT CHECKPOINT SUMMARY\b/m);
   if (!match) return "";
-  return source.slice(match.index).split(/\n\n\[COLD MEMORY:/, 1)[0].trim();
+  return source
+    .slice(match.index)
+    .split(/\n\n\[(?:COLD MEMORY:|PROXY RESUME DIRECTIVE\]|EPISODIC KNOWLEDGE\b)/, 1)[0]
+    .trim();
 }
 
 function checkpointSummaryHash(text) {
@@ -664,6 +676,31 @@ function appendCheckpointHint(body, checkpointPath) {
   return false;
 }
 
+function restoreCheckpointNextAction(body, file) {
+  const item = body.input.findLast(isCompactionSummaryItem);
+  const content = messageContentText(item?.content);
+  const summary = checkpointSummaryText(content);
+  const next = compactionTextMetrics(summary).sections.get("NEXT ACTION");
+  if (!next || !item) return false;
+  const task = previousCheckpointTask({ input: [item] });
+  if (!task || !isGenericCompactionNext(next, task)) return false;
+  try {
+    const archive = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (checkpointSummaryHash(archive.compact_summary) !== checkpointSummaryHash(summary)) return false;
+    const continuity = buildCompactionContinuity(archive.payload?.request);
+    if (continuity.task !== task) return false;
+    const fallback = isGenericCompactionNext(continuity.activeStep, task) ? continuity.previousNext : continuity.activeStep;
+    if (isGenericCompactionNext(fallback, task)) return false;
+    const updated = content.replace(/(^## NEXT ACTION[ \t]*\r?\n)[\s\S]*?(?=^#{1,6}[ \t]|$(?![\s\S]))/m,
+      (_, heading) => `${heading}\n${fallback}\n\n`);
+    if (updated === content) return false;
+    item.content = typeof item.content === "string" ? updated : [{ type: "input_text", text: updated }];
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isCompactionRequest(body) {
   if (!body || typeof body !== "object" || !Array.isArray(body.input)) return false;
   const latestUser = [...body.input].reverse().find(isUserMessageItem);
@@ -702,7 +739,7 @@ function applyCompactionPolicy(body, limit = COMPACT_MAX_OUTPUT_TOKENS, continui
   body.tool_choice = "none";
   body.parallel_tool_calls = false;
   const anchor = compactionContinuityPrompt(continuity);
-  const contract = `COMPACTION OUTPUT CONTRACT: Return only a dense Russian checkpoint. The first line must be # CONTEXT CHECKPOINT SUMMARY. Use Markdown headings in this exact order: CURRENT TASK, WORK COMPLETED, DECISIONS AND CONSTRAINTS, STATE SNAPSHOT, OPEN ISSUES, PARKED TASKS, NEXT ACTION. Every heading is mandatory; write '- Нет.' when empty. CRITICAL REQUIREMENT: Review the entire preceding history carefully. List ALL steps that were already implemented, edited, or tested under WORK COMPLETED. NEVER list completed tasks or already applied patches in OPEN ISSUES or NEXT ACTION. Under CURRENT TASK, preserve the authoritative continuity anchor below instead of reviving an older task. Under NEXT ACTION, resume the active plan below when it exists. Target 1200-1800 tokens, start NEXT ACTION before token 2000, and finish it with a complete sentence.${anchor ? `\n\n${anchor}` : ""}`;
+  const contract = `COMPACTION OUTPUT CONTRACT: Return only a dense Russian checkpoint. The first line must be # CONTEXT CHECKPOINT SUMMARY. Use Markdown headings in this exact order: CURRENT TASK, WORK COMPLETED, DECISIONS AND CONSTRAINTS, STATE SNAPSHOT, OPEN ISSUES, PARKED TASKS, NEXT ACTION. Every heading is mandatory; write '- Нет.' when empty. CRITICAL REQUIREMENT: Review the entire preceding chronological history (both tool calls and tool outputs) carefully. List ALL verified edits, commits, builds, and passing checks under WORK COMPLETED, citing exact file paths, symbol names, line numbers, and outcomes. Keep STATE SNAPSHOT concise (<= 12 short bullets; NEVER paste raw multiline scripts or full logs). NEVER mark failed, reverted, or unverified tool calls as completed; put failures and unresolved checks under OPEN ISSUES. NEVER list already completed steps in OPEN ISSUES or NEXT ACTION. Under CURRENT TASK, preserve the authoritative continuity anchor below instead of reviving an older task. Under NEXT ACTION, resume the exact first unfinished step (with exact file paths, symbols/line ranges, and commands). Target 1400-2600 tokens, start NEXT ACTION before token 3000, and finish it with a complete sentence.${anchor ? `\n\n${anchor}` : ""}`;
 
   const preserveKv = Boolean(options.preserveKvCache ?? (COMPACT_KV_CACHE_PRESERVE && !SELFTEST_MODE));
 
@@ -737,7 +774,7 @@ function applyCompactionPolicy(body, limit = COMPACT_MAX_OUTPUT_TOKENS, continui
   if (Array.isArray(body.input) && body.input.length) {
     const lastItem = body.input[body.input.length - 1];
     if (isUserMessageItem(lastItem)) {
-      const explicitPrompt = `${preserveKv ? `${contract}\n\n` : ""}Выполняется КОМПАКЦИЯ КОНТЕКСТА. Создай структурированный # CONTEXT CHECKPOINT SUMMARY на русском языке.\nВНИМАНИЕ: Все шаги, которые уже были выполнены или протестированы в диалоге выше, ОБЯЗАТЕЛЬНО запиши в '## WORK COMPLETED'. Ни в коем случае не повторяй их в '## NEXT ACTION' или '## OPEN ISSUES'. В '## CURRENT TASK' сохрани активную задачу из AUTHORITATIVE CONTINUITY ANCHOR, не возвращайся к старой задаче. В '## NEXT ACTION' продолжи активный план из anchor, если он присутствует.${anchor ? `\n\n${anchor}` : ""}`;
+      const explicitPrompt = `${preserveKv ? `${contract}\n\n` : ""}Выполняется КОМПАКЦИЯ КОНТЕКСТА. Создай подробный и точный # CONTEXT CHECKPOINT SUMMARY на русском языке.\nВНИМАНИЕ:\n1. Записывай в '## WORK COMPLETED' ТОЛЬКО то, что подтверждено успешным результатом инструмента ([РЕЗУЛЬТАТ]: Success / Exit code: 0 / passed). Неудачные или отклонённые вызовы фиксируй в '## OPEN ISSUES'.\n2. Обязательно сохрани точные пути к файлам, имена функций/структур, номера строк, хеши коммитов, коды ошибок и счётчики тестов.\n3. В '## CURRENT TASK' сохрани активную задачу из AUTHORITATIVE CONTINUITY ANCHOR.\n4. В '## NEXT ACTION' укажи точный следующий незавершённый шаг (файл, символ/диапазон строк, команда проверки), чтобы продолжить ровно с этого места без повторной разведки.${anchor ? `\n\n${anchor}` : ""}`;
       if (typeof lastItem.content === "string") {
         lastItem.content = explicitPrompt;
       } else if (Array.isArray(lastItem.content)) {
@@ -1204,15 +1241,24 @@ function isPollingToolCall(identity) {
   return /\b(?:Start-Sleep|sleep|timeout)\b|Get-Content\s+[^\r\n]*-Wait\b|\btail\s+-f\b/i.test(identity.signature);
 }
 
-function repeatedToolCallRecovery(body, threshold = REPEAT_GUARD_THRESHOLD) {
+function repeatedToolCallRecovery(body, threshold = REPEAT_GUARD_THRESHOLD, onRepeat) {
   if (!Array.isArray(body?.input)) return null;
   const pending = new Map();
-  const seen = new Map();
+  let seen = new Map();
   let latest = null;
   for (const item of body.input) {
     if (!item || typeof item !== "object") continue;
+    if (isCompactionSummaryItem(item)) {
+      seen = new Map((priorProjectState({ ...body, input: [item] })?.progress || []).map(entry => [entry.key, entry.count]));
+      pending.clear();
+      latest = null;
+      continue;
+    }
     if ((item.role === "user" || item.type === "input_text") && item.type !== "function_call_output" && item.type !== "custom_tool_call_output") {
+      const text = messageContentText(item.content);
+      if (isUserControlEnvelope(text) || isContinuationOnlyUserUpdate(text) || isScopeOnlyUpdate(text)) continue;
       seen.clear();
+      pending.clear();
       latest = null;
       continue;
     }
@@ -1229,18 +1275,116 @@ function repeatedToolCallRecovery(body, threshold = REPEAT_GUARD_THRESHOLD) {
       continue;
     }
     const outcome = canonicalToolOutcome(item);
-    const key = `${identityForOutput.signature}\n${crypto.createHash("sha256").update(outcome).digest("hex")}`;
+    const key = toolObservationKey(identityForOutput, outcome);
     const count = (seen.get(key) || 0) + 1;
     seen.set(key, count);
-    latest = { name: identityForOutput.name, signature: identityForOutput.signature, count, outcome };
+    const failureKey = toolFailureKey(identityForOutput, item, outcome);
+    const failureCount = failureKey ? (seen.get(failureKey) || 0) + 1 : 0;
+    if (failureKey) seen.set(failureKey, failureCount);
+    latest = { name: identityForOutput.name, signature: identityForOutput.signature, count: Math.max(count, failureCount), outcome, repeatedFailure: failureCount > count };
+    if (latest.count >= threshold) onRepeat?.(item, latest);
   }
   return latest && latest.count >= threshold ? latest : null;
 }
 
+function toolObservationKey(identity, outcome) {
+  return crypto.createHash("sha256").update(`${identity.signature}\n${outcome}`).digest("hex");
+}
+
+function toolFailureKey(identity, item, outcome) {
+  if (classifyToolOutcome(toolOutputText(item)) !== "fail") return "";
+  return crypto.createHash("sha256").update(`failure\n${identity.name}\n${outcome}`).digest("hex");
+}
+
+function projectProgress(items, previous = []) {
+  const pending = new Map();
+  const observed = new Map(previous.map(entry => [entry.key, entry]));
+  for (const item of items) {
+    const identity = toolCallIdentity(item);
+    const id = item?.call_id || item?.id;
+    if (identity && id && !isPollingToolCall(identity)) pending.set(id, identity);
+    if (!["function_call_output", "custom_tool_call_output"].includes(item?.type) || !pending.has(id)) continue;
+    const call = pending.get(id);
+    pending.delete(id);
+    const rawOutcome = toolOutputText(item);
+    const outcome = canonicalToolOutcome(item);
+    const key = toolObservationKey(call, outcome);
+    const count = (observed.get(key)?.count || 0) + 1;
+    const failed = classifyToolOutcome(rawOutcome) === "fail";
+    const reason = failed ? rawOutcome.split(/\r?\n/).find(line => /\b(?:error|failed|cannot|denied|timed out|not found)\b/i.test(line)) : "";
+    observed.delete(key);
+    observed.set(key, {
+      key, count: Math.min(count, 100),
+      tool: memorySanitize(call.name, 100),
+      failed,
+      reason: memorySanitize(reason, 160)
+    });
+    const failureKey = toolFailureKey(call, item, outcome);
+    if (failureKey) {
+      const failures = (observed.get(failureKey)?.count || 0) + 1;
+      observed.delete(failureKey);
+      observed.set(failureKey, { key: failureKey, count: Math.min(failures, 100), tool: memorySanitize(call.name, 100), failed: true, reason: memorySanitize(reason, 160), grouped: true });
+    }
+    while (observed.size > 24) observed.delete(observed.keys().next().value);
+  }
+  return [...observed.values()];
+}
+
+function completionProof(items, previous = []) {
+  const proofs = new Set(previous);
+  const pending = new Map();
+  for (const item of items) {
+    const identity = toolCallIdentity(item);
+    const id = item?.call_id || item?.id;
+    if (identity && id) {
+      const name = identity.name.split("::").at(-1);
+      const command = /^(?:exec_command|shell_command)$/i.test(name) ? shellCommandText(item.arguments).trim() : "";
+      const kind = /^(?:git_commit|commit)$/i.test(name) || /^(?:git(?:\.exe)?\s+commit)(?:\s|$)/i.test(command)
+        ? "commit" : /^(?:run_tests|test_runner)$/i.test(name) ||
+          /^(?:(?:npm|pnpm|yarn|cargo|go|dotnet)\s+test|(?:python|py)\s+-m\s+pytest|pytest|node\s+--test)(?:\s|$)/i.test(command) ? "tests" : "";
+      if (kind) pending.set(id, kind);
+      continue;
+    }
+    if (!["function_call_output", "custom_tool_call_output"].includes(item?.type) || !pending.has(id)) continue;
+    const kind = pending.get(id);
+    pending.delete(id);
+    const output = toolOutputText(item);
+    if (classifyToolOutcome(output) === "fail" || /\b(?:prohibited|blocked|not executed|not run|[1-9]\d*\s+failed)\b/i.test(output)) {
+      proofs.delete(kind);
+    } else if (kind === "commit" && /^\[[^\]\r\n]+\s+[0-9a-f]{7,40}\]\s+\S/im.test(output) ||
+        kind === "tests" && /\b(?:[1-9]\d*\s+passed|tests?\s+(?:passed|pass)|SELFTEST PASS|test result:\s*ok)\b/im.test(output)) {
+      proofs.add(kind);
+    }
+  }
+  return [...proofs];
+}
+
+function qualifyCompletionClaims(text, body) {
+  if (!body) return text;
+  let proof;
+  let inFence = false;
+  return String(text || "").split("\n").map(line => {
+    if (/^\s*`{3}/.test(line)) inFence = !inFence;
+    if (inFence) return line;
+    const claim = line.trim().replace(/^[-*]\s+/, "").replace(/\*\*/g, "");
+    const operation = /^(?:коммит\s+(?:успешно\s+)?(?:создан|сделан)|commit\s+(?:was\s+)?(?:created|succeeded))(?=\s|[.:—!?]|$)/iu.test(claim) ||
+      /^(?:коммит|commit)\s*[:—]\s*`?[0-9a-f]{7,40}`?(?:\s|$)/i.test(claim) ? "commit" :
+      /^(?:(?:все\s+)?тесты\s+(?:успешно\s+)?(?:прошли|пройдены)|(?:all\s+)?tests?\s+passed)/iu.test(claim) ? "tests" : "";
+    if (!operation) return line;
+    proof ||= buildCompactionContinuity(body).completionProof;
+    if (proof.includes(operation)) return line;
+    return operation === "commit"
+      ? "Коммит: прокси не получил подтверждение создания."
+      : "Тесты: прокси не получил подтверждение успешного запуска.";
+  }).join("\n");
+}
 function repeatRecoveryDirective(recovery) {
   if (!recovery) return "";
+  if (recovery.repeatedFailure) {
+    return `[REPEAT RECOVERY GUARD: ${recovery.name} returned the same error ${recovery.count} times despite changed arguments. Changing format alone has not helped. Diagnose the reported cause with a different in-scope tool before retrying, or report a concrete blocker.]`;
+  }
   const hash = crypto.createHash("sha256").update(recovery.signature).digest("hex").slice(0, 12);
-  return `[REPEAT RECOVERY GUARD: ${recovery.name} with the same arguments (${hash}) has already produced equivalent output ${recovery.count} consecutive times. Do NOT invoke that same tool with those same arguments again. The current approach made no observable progress. Continue the active task without stopping: inspect why the expected result is missing, verify assumptions and paths, then use a materially different command, arguments, or tool.]`;
+  return `[REPEAT RECOVERY GUARD: ${recovery.name} with the same arguments (${hash}) has already produced equivalent output ${recovery.count} times for this task. Repeat it only if relevant state changed. Inspect the error, choose a materially different in-scope step, or report a concrete blocker if no such step remains.]`;
 }
 
 function injectRepeatDirective(body, directive) {
@@ -1507,6 +1651,7 @@ function isUserControlEnvelope(text) {
 function isContinuationOnlyUserUpdate(text) {
   const value = String(text || "").trim();
   if (!value || value.length > 700) return false;
+  if (isExplicitResume(value)) return true;
   return /^(?:да|ок(?:ей)?|хорошо|делай|продолжай|согласен|верно|погоди|стоп|кстати|и\s+ещ[её]|ещ[её]|только\s+не|кроме|не\s+надо|готово|починил(?:а|и)?|исправил(?:а|и)?|сделал(?:а|и)?|перезапустил(?:а|и)?)(?=\s|[,.:;!?]|$)/iu.test(value);
 }
 
@@ -1629,6 +1774,49 @@ function previousCheckpointTask(body) {
   return "";
 }
 
+function taskLimits(text) {
+  const operations = {
+    tests: /^(?:тесты\s+(?:не\s+(?:запускай|запускать)|можно\s+запускать)|(?:не\s+(?:запускай|запускать)|можно\s+запускать)\s+тесты|(?:do not|don't|you may)\s+run\s+(?:the\s+)?tests|no tests|skip tests)$/iu,
+    edit: /^(?:не\s+меняй\s+(?:код|файлы)|(?:код|файлы)\s+(?:не\s+менять|можно\s+менять)|(?:do not|don't|you may)\s+edit\s+files)$/iu,
+    push: /^(?:не\s+пушь|можно\s+пушить|(?:do not|don't|you may)\s+push|no push)$/iu,
+    commit: /^(?:не\s+(?:коммить|делай\s+коммит(?:ы)?)|коммит(?:ы)?\s+(?:не\s+делай|можно\s+делать)|можно\s+сделать\s+коммит|(?:do not|don't|you may)\s+commit|no commits?)$/iu,
+    index: /^(?:(?:граф|индекс)\s+(?:не\s+обновляй|можно\s+обновить)|(?:не\s+обновляй|можно\s+обновить)\s+(?:граф|индекс)|(?:do not|don't|you may)\s+(?:reindex|refresh the index)|no reindex)$/iu
+  };
+  return String(text || "").split(/[,;.!?\n]+/).flatMap(part => {
+    const clause = part.trim().replace(/^(?:(?:но|и|пока|только|теперь|but|and|now)\s+)+/iu, "");
+    const match = Object.entries(operations).find(([, pattern]) => pattern.test(clause));
+    return match ? [{ operation: match[0], text: clause }] : [];
+  });
+}
+
+function isScopeOnlyUpdate(text) {
+  const clauses = String(text || "").split(/[,;.!?\n]+/).filter(part => part.trim());
+  return clauses.length > 0 && clauses.every(part => taskLimits(part).length > 0);
+}
+
+const PROJECT_CHECKPOINT_CACHE = new Map();
+
+function priorProjectState(body) {
+  const file = checkpointForRequest(body);
+  if (!file) return null;
+  try {
+    if (!PROJECT_CHECKPOINT_CACHE.has(file)) {
+      const { payload } = JSON.parse(fs.readFileSync(file, "utf8"));
+      PROJECT_CHECKPOINT_CACHE.set(file, { key: requestCacheKey(payload?.request), continuity: payload?.continuity });
+      if (PROJECT_CHECKPOINT_CACHE.size > 64) PROJECT_CHECKPOINT_CACHE.delete(PROJECT_CHECKPOINT_CACHE.keys().next().value);
+    }
+    const saved = PROJECT_CHECKPOINT_CACHE.get(file);
+    const savedKey = saved.key;
+    const currentKey = requestCacheKey(body);
+    if (!savedKey.startsWith("model:") && !currentKey.startsWith("model:") && savedKey !== currentKey) return null;
+    const cwd = extractEnvironmentCwd(body);
+    if (cwd && saved.continuity?.cwd && projectKey(cwd) !== projectKey(saved.continuity.cwd)) return null;
+    return saved.continuity || null;
+  } catch {
+    return null;
+  }
+}
+
 function buildCompactionContinuity(body) {
   const items = compactionHistoryWindow(body);
   const users = [];
@@ -1655,8 +1843,8 @@ function buildCompactionContinuity(body) {
   if (latest && isTemporaryInterruption(latest.text) && previousTask) {
     task = { index: -1, text: previousTask };
     temporaryUpdate = true;
-  } else if (latest && isContinuationOnlyUserUpdate(latest.text)) {
-    task = [...users.slice(0, -1)].reverse().find(entry => !isContinuationOnlyUserUpdate(entry.text)) || null;
+  } else if (latest && (isContinuationOnlyUserUpdate(latest.text) || isScopeOnlyUpdate(latest.text))) {
+    task = [...users.slice(0, -1)].reverse().find(entry => !isContinuationOnlyUserUpdate(entry.text) && !isScopeOnlyUpdate(entry.text)) || null;
   }
   if (!task) {
     if (previousTask) task = { index: -1, text: previousTask };
@@ -1673,15 +1861,37 @@ function buildCompactionContinuity(body) {
     const score = i;
     if (!plan || score >= plan.score) plan = { ...candidate, score, overlap };
   }
-  const activeStep = plan?.steps.find(step => step.status === "in_progress") || plan?.steps.find(step => step.status === "pending") || null;
+  const previous = compactionTextMetrics(checkpointSummaryText(messageContentText(
+    Array.isArray(body?.input) ? body.input.findLast(isCompactionSummaryItem)?.content : null
+  )));
+  const cwd = extractEnvironmentCwd(body);
+  const saved = task?.index === -1 ? priorProjectState(body) : null;
+  const inherited = saved && (!cwd || !saved.cwd || cwd === saved.cwd) ? saved : null;
+  const inheritedLimits = inherited?.limits || (task?.index === -1 ? taskLimits(previousTask) : []);
+  const limits = new Map(inheritedLimits.map(limit => [limit.operation, limit]));
+  for (const user of users.filter(entry => entry.index >= (task?.index ?? 0))) {
+    for (const limit of taskLimits(user.text)) limits.set(limit.operation, limit);
+  }
+  const steps = (plan?.steps || reconcileContinuityPlan(inherited, previous.sections.get("WORK COMPLETED"))?.plan || [])
+    .slice(0, 16).map(step => ({ step: memorySanitize(step.step, 1000), status: step.status }));
+  const activeStep = steps.find(step => step.status === "in_progress") || steps.find(step => step.status === "pending");
+  const latestUpdate = latest && latest.index !== task?.index ? memorySanitize(latest.text, 1600) : "";
+  const preservePreviousNext = Boolean(previousTask) && task?.index === -1 && !latestUpdate;
   return {
     task: task ? memorySanitize(task.text, COMPACT_TASK_ANCHOR_MAX_CHARS) : "",
-    latestUpdate: latest && latest.index !== task?.index ? memorySanitize(latest.text, 1600) : "",
+    previousTask: previousTask ? memorySanitize(previousTask, COMPACT_TASK_ANCHOR_MAX_CHARS) : "",
+    latestUpdate,
     temporaryUpdate,
-    plan: plan?.steps || [],
+    plan: steps,
     activeStep: activeStep?.step || "",
-    cwd: extractEnvironmentCwd(body),
-    referencedPaths: extractReferencedPaths(body)
+    previousNext: preservePreviousNext
+      ? (previous.sections.get("NEXT ACTION") || "").split(/\r?\n#{1,6}[ \t]/, 1)[0].trim()
+      : "",
+    cwd: cwd || inherited?.cwd || "",
+    limits: [...limits.values()],
+    progress: projectProgress(items.slice(Math.max(0, task?.index ?? 0)), inherited?.progress),
+    completionProof: completionProof(items.slice(Math.max(0, task?.index ?? 0)), inherited?.completionProof),
+    referencedPaths: [...new Set([...extractReferencedPaths(body), ...(inherited?.referencedPaths || [])])].slice(0, 10)
   };
 }
 
@@ -1692,7 +1902,11 @@ function compactionContinuityPrompt(continuity) {
     "System/developer/AGENTS/environment envelopes are policy context, never the user's active task.",
     `ACTIVE USER REQUEST: ${continuity.task}`
   ];
+  if (!isGenericCompactionNext(continuity.previousNext, continuity.task)) {
+    lines.push("Previous concrete resume point follows. Advance it only using evidence from the current window. Preserve the first unfinished operation and avoid repeating completed discovery:", continuity.previousNext);
+  }
   if (continuity.latestUpdate) lines.push(`${continuity.temporaryUpdate ? "TEMPORARY INTERRUPTION (complete it once, then resume ACTIVE USER REQUEST; never promote it to the primary task)" : "LATEST USER UPDATE"}: ${continuity.latestUpdate}`);
+  for (const limit of continuity.limits || []) lines.push(`USER SCOPE (${limit.operation}): ${limit.text}`);
   if (continuity.plan.length) {
     lines.push("ACTIVE PLAN:");
     for (const step of continuity.plan) lines.push(`- [${step.status || "pending"}] ${memorySanitize(step.step, 1000)}`);
@@ -1716,6 +1930,15 @@ function reconcileContinuityPlan(continuity, workCompleted) {
   const activeStep = plan.find(step => step.status === "in_progress") || plan.find(step => step.status === "pending") || null;
   return { ...continuity, plan, activeStep: activeStep?.step || "" };
 }
+function isGenericCompactionNext(value, task) {
+  const line = String(value || "").trim();
+  if (!line || /Молча восстановить состояние|Сверить рабочую директорию|ближайшего незавершённого шага|Сформулировать конкретный следующий шаг/i.test(line)) return true;
+  const echo = line.match(/^[-*]?\s*(?:Продолжить решение активной задачи|Сосредоточиться на активной задаче пользователя):\s*([^\n]+)/i)?.[1];
+  if (!echo || !task) return false;
+  const normalized = echo.replace(/\.\s*Опираться на последние[^\n]*$/i, "").trim();
+  return task.startsWith(normalized.replace(/\.$/, "")) || normalized.startsWith(task.slice(0, 100));
+}
+
 function enforceCompactionContinuity(text, continuity) {
   const metrics = compactionTextMetrics(text);
   if (!continuity?.task || !isValidCompactionText(text)) return text;
@@ -1746,22 +1969,44 @@ function enforceCompactionContinuity(text, continuity) {
     ...envAdditions,
     "- PROXY CONTINUITY GUARD: CURRENT TASK preserves the user request. ACTIVE PLAN is the last recorded plan and may lag behind tool results. Resolve contradictions using successful task-specific evidence; do not repeat completed discovery or assume a pending implementation is finished."
   ].filter(Boolean).join("\n");
-  const taskTokens = continuityTokens(continuity.task);
-  const generatedTokens = continuityTokens(generatedTask);
-  const overlap = [...taskTokens].filter(token => generatedTokens.has(token)).length;
-  const sameTask = overlap >= 2 && overlap / Math.max(1, Math.min(taskTokens.size, generatedTokens.size)) >= 0.5;
   const candidateNext = metrics.sections.get("NEXT ACTION") || "";
-  const isGenericNext = !candidateNext || /Молча восстановить состояние|Сверить рабочую директорию|ближайшего незавершённого шага|Сформулировать конкретный следующий шаг/i.test(candidateNext);
+  const isGenericNext = isGenericCompactionNext(candidateNext, continuity.task);
+  let driftedToPreviousTask = false;
+  if (continuity.previousTask && continuity.previousTask !== continuity.task) {
+    const taskTokens = continuityTokens(continuity.task);
+    const activeTokens = new Set([
+      ...taskTokens,
+      ...continuityTokens(continuity.activeStep || ""),
+      ...continuityTokens(metrics.sections.get("WORK COMPLETED") || "")
+    ]);
+    const generatedTokens = continuityTokens(generatedTask);
+    const genCurrHits = [...generatedTokens].filter(token => taskTokens.has(token)).length;
+    const nextTokens = continuityTokens(candidateNext);
+    const nextActiveHits = [...nextTokens].filter(token => activeTokens.has(token)).length;
+    if (genCurrHits === 0 && nextActiveHits === 0) {
+      driftedToPreviousTask = true;
+    }
+  }
   let next = candidateNext;
-  if (!sameTask || isGenericNext) {
+  if (isGenericNext || driftedToPreviousTask) {
     if (continuity.activeStep) {
       next = `- Продолжить активный план с шага: ${memorySanitize(continuity.activeStep, 1200)} Не возвращаться к более старой задаче.`;
+    } else if (continuity.latestUpdate && !continuity.temporaryUpdate) {
+      next = `- Продолжить работу по последнему уточнению пользователя («${memorySanitize(continuity.latestUpdate, 400)}»), опираясь на последние подтверждённые находки из WORK COMPLETED и STATE SNAPSHOT без повторного запуска старого исследования.`;
+    } else if (!isGenericCompactionNext(continuity.previousNext, continuity.task)) {
+      next = continuity.previousNext;
     } else if (continuity.task) {
       next = `- Сосредоточиться на активной задаче пользователя: ${memorySanitize(continuity.task, 500)}. Опираться на последние подтверждённые находки и не начинать исследование заново.`;
     }
   }
   const sections = new Map(metrics.sections);
   sections.set("CURRENT TASK", current);
+  const decisions = (metrics.sections.get("DECISIONS AND CONSTRAINTS") || "").split("\n")
+    .filter(line => !/^\s*- USER SCOPE \(/.test(line));
+  for (const limit of continuity.limits || []) {
+    decisions.push(`- USER SCOPE (${limit.operation}): ${limit.text}. Latest explicit instruction for this operation. Continue other authorized work.`);
+  }
+  sections.set("DECISIONS AND CONSTRAINTS", decisions.filter(Boolean).join("\n"));
   sections.set("STATE SNAPSHOT", snapshot);
   sections.set("NEXT ACTION", next);
   return ["# CONTEXT CHECKPOINT SUMMARY", ...COMPACTION_REQUIRED_HEADINGS.flatMap(heading => [`## ${heading}`, sections.get(heading)])].join("\n\n");
@@ -1803,9 +2048,19 @@ function repairCompactionText(text, recovery = "", outputLimitHit = false) {
   const parts = ["# CONTEXT CHECKPOINT SUMMARY"];
   for (const heading of COMPACTION_REQUIRED_HEADINGS) {
     let value = generated.sections.get(heading) || previous.sections.get(heading) || fallback[heading];
+    if (heading === "WORK COMPLETED" && generated.sections.has(heading) && previous.sections.has(heading)) {
+      const prevWork = previous.sections.get(heading) || "";
+      const freshMatch = prevWork.match(/(?:^|\n)(- (?:Последние подтверждённые находки и действия текущей итерации|Подтверждённый прогресс по текущей задаче):[\s\S]*)$/);
+      if (freshMatch && !value.includes(freshMatch[1].slice(0, 60))) {
+        value = `${value}\n\n${freshMatch[1].trim()}`;
+      }
+    }
+    if (heading === "STATE SNAPSHOT" && value.length > 3600) {
+      value = `...[truncated older snapshot]...\n${value.slice(-3400)}`;
+    }
     if (heading === "NEXT ACTION" && outputLimitHit) {
       const completeLines = value.split(/\r?\n/).filter(line => /[.!?…。！？)`\]}>]$/.test(line.trim()));
-      value = [...completeLines, fallback[heading]].join("\n");
+      value = completeLines.length ? completeLines.join("\n") : fallback[heading];
     }
     parts.push(`## ${heading}`, value);
   }
@@ -1820,33 +2075,302 @@ function cleanRecoveryText(text, limit = 4000) {
     .slice(0, limit);
 }
 
+function cleanRecoveryTextPreserveLines(text, limit = 2200) {
+  let s = String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/<\/?(?:environment_context|turn_aborted|INSTRUCTIONS)[^>]*>/gi, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (!limit || s.length <= limit) return s;
+  const marker = "\n...[truncated]...\n";
+  const avail = Math.max(80, limit - marker.length);
+  const head = Math.floor(avail * 0.65);
+  const tail = Math.max(20, avail - head);
+  return `${safeSlice(s, 0, head).trimEnd()}${marker}${safeSlice(s, -tail).trimStart()}`;
+}
+
+function rawToolOutputString(item) {
+  if (!item || typeof item !== "object") return "";
+  if (typeof item.output === "string") return item.output;
+  if (Array.isArray(item.output)) {
+    return item.output.map(b => typeof b === "string" ? b : (b?.text || b?.content || "")).filter(Boolean).join("\n");
+  }
+  try { return JSON.stringify(item.output ?? ""); } catch { return ""; }
+}
+
+function setToolOutputTruncated(item, maxChars) {
+  if (!item || typeof item !== "object") return;
+  const text = rawToolOutputString(item);
+  if (!text || text.length <= maxChars) return;
+  const head = Math.max(120, Math.floor(maxChars * 0.5));
+  const tail = Math.max(120, maxChars - head);
+  const compact = `${safeSlice(text, 0, head)}\n...[output truncated for summary]...\n${safeSlice(text, -tail)}`;
+  if (typeof item.output === "string") {
+    item.output = compact;
+  } else if (Array.isArray(item.output)) {
+    item.output = [{ type: "input_text", text: compact }];
+  }
+}
+
+function extractPatchTargets(patchText) {
+  const files = [];
+  const matches = String(patchText || "").matchAll(/\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:\s*([^\r\n]+)/g);
+  for (const m of matches) {
+    const f = m[1].trim();
+    if (f && !files.includes(f)) files.push(f);
+  }
+  return files;
+}
+
+function classifyToolOutcome(outputText) {
+  const s = String(outputText || "");
+  if (!s.trim()) return "unknown";
+  const exitMatch = s.match(/Process exited with code\s+(\d+)|Exit code:\s*(\d+)/i);
+  if (exitMatch) {
+    const code = Number(exitMatch[1] ?? exitMatch[2]);
+    return code === 0 ? "ok" : "fail";
+  }
+  if (/Success\.\s+Updated|patch applied/i.test(s) && !/failed|error:/i.test(s)) return "ok";
+  if (/verification failed|failed to|error\[E\d+\]|^\s*error:/im.test(s)) return "fail";
+  return "ok";
+}
+
+function summarizePatchCall(patchText, maxChars = 700) {
+  const files = extractPatchTargets(patchText);
+  const hunks = String(patchText || "").split(/\r?\n/)
+    .filter(l => /^(?:\*\*\*\s+(?:Update|Add|Delete|Move to)|@@\s)/.test(l))
+    .slice(0, 12);
+  const base = files.length ? `apply_patch files=[${files.join(", ")}]` : "apply_patch";
+  const body = hunks.length ? `${base}\n${hunks.join("\n")}` : `${base}\n${cleanRecoveryTextPreserveLines(patchText, maxChars)}`;
+  return cleanRecoveryTextPreserveLines(body, maxChars);
+}
+
 function extractRecentProgressSummary(body) {
   const windowItems = compactionHistoryWindow(body);
+  const outputByCallId = new Map();
+  for (const item of windowItems) {
+    if (!item || typeof item !== "object") continue;
+    if ((item.type === "function_call_output" || item.type === "custom_tool_call_output") && (item.call_id || item.id)) {
+      outputByCallId.set(item.call_id || item.id, rawToolOutputString(item));
+    }
+  }
   const progressLines = [];
   for (const item of windowItems) {
     if (!item) continue;
     if (item.role === "assistant" && item.content) {
-      const text = typeof item.content === "string"
-        ? item.content
-        : Array.isArray(item.content)
-          ? item.content.map(c => c?.text || "").join(" ")
-          : "";
-      const clean = text.replace(/<[^>]+>/g, "").trim();
-      if (clean && !clean.startsWith("# CONTEXT CHECKPOINT") && clean.length > 20 && clean.length < 500) {
-        progressLines.push(clean.replace(/\s+/g, " "));
+      const clean = cleanRecoveryText(messageContentText(item.content), 420);
+      if (clean && !clean.startsWith("# CONTEXT CHECKPOINT") && clean.length > 20) {
+        progressLines.push(clean);
       }
-    } else if (item.name === "apply_patch" || (item.type === "custom_tool_call" && item.name === "apply_patch")) {
+    } else if (item.name === "apply_patch" || ((item.type === "custom_tool_call" || item.type === "function_call") && item.name === "apply_patch")) {
       const patch = String(item.input || item.arguments || "");
-      const m = patch.match(/Update File:\s*([^\r\n]+)/);
-      if (m) progressLines.push(`Применён патч к файлу: ${m[1].trim()}`);
+      const files = extractPatchTargets(patch);
+      if (files.length) {
+        const out = outputByCallId.get(item.call_id || item.id) || "";
+        const status = classifyToolOutcome(out);
+        if (status === "fail") progressLines.push(`[НЕУДАЧНЫЙ ПАТЧ] ${files.join(", ")}`);
+        else if (status === "ok") progressLines.push(`Применён патч к: ${files.join(", ")}`);
+        else progressLines.push(`Вызван apply_patch (результат не подтверждён): ${files.join(", ")}`);
+      }
+    } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+      const out = rawToolOutputString(item);
+      for (const line of out.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t) continue;
+        if (/^(?:test result:|running \d+ tests?|error\[E\d+\]|\[[^\]]+\s+[0-9a-f]{7,40}\])/i.test(t) ||
+            /\b(?:passed|failed|0 errors)\b.*\b(?:passed|failed|warnings)\b/i.test(t)) {
+          progressLines.push(cleanRecoveryText(t, 300));
+        }
+      }
     }
   }
-  return progressLines.slice(-10);
+  const deduped = [];
+  for (const line of progressLines) {
+    if (!deduped.includes(line)) deduped.push(line);
+  }
+  return deduped.slice(-16);
 }
 
-function buildCompactionRecoverySummary(body) {
+function dynamicCompactionEvidenceBudgetChars(body, tailChars = 8000) {
+  const fixedChars = String(body?.instructions || "").length + tailChars;
+  const cpt = Math.max(1.8, Math.min(4.0, MODEL_CONTEXT_STATE.charsPerToken || 2.6));
+  const fixedTokens = Math.ceil(fixedChars / cpt) + COMPACT_MAX_OUTPUT_TOKENS + 6500;
+  const availTokens = Math.max(8000, effectiveNCtx() - fixedTokens);
+  // Keep total compaction prompt in the fast ~42k-50k VRAM sweet spot while still fitting full chronological tool evidence.
+  return Math.min(62000, Math.max(28000, Math.floor(availTokens * cpt * 0.85)));
+}
+
+function extractRecentCompactionEvidence(body, maxChars = 0) {
+  const windowItems = compactionHistoryWindow(body);
+  if (!windowItems.length) return "";
+  const budgetChars = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0
+    ? Number(maxChars)
+    : dynamicCompactionEvidenceBudgetChars(body);
+
+  // Exclude trailing compaction instruction item if present.
+  const effectiveItems = windowItems.filter((it, idx) => {
+    if (idx === windowItems.length - 1 && isUserMessageItem(it) && isCompactionInstructionText(messageContentText(it.content))) {
+      return false;
+    }
+    return true;
+  });
+
+  // Pair outputs so early digest / patches can know exact outcomes.
+  const outputStatusByCallId = new Map();
+  let totalToolOutputs = 0;
+  let totalReasonings = 0;
+  for (const it of effectiveItems) {
+    if (!it || typeof it !== "object") continue;
+    if (it.type === "reasoning") totalReasonings++;
+    if (it.type === "function_call_output" || it.type === "custom_tool_call_output") {
+      totalToolOutputs++;
+      const cid = it.call_id || it.id;
+      if (cid) outputStatusByCallId.set(cid, classifyToolOutcome(rawToolOutputString(it)));
+    }
+  }
+
+  let outputIdx = 0;
+  let reasoningIdx = 0;
+  const entries = [];
+
+  for (const item of effectiveItems) {
+    if (!item || typeof item !== "object") continue;
+    if (item.type === "reasoning") {
+      const idxFromEnd = totalReasonings - 1 - reasoningIdx++;
+      const raw = reasoningTextFromObject(item);
+      if (!raw) continue;
+      entries.push({
+        kind: "reasoning",
+        recent: idxFromEnd < 8,
+        raw,
+        format: (cap) => cap <= 0 ? "" : `[МЫСЛЬ] ${cleanRecoveryText(raw, cap)}`
+      });
+      continue;
+    }
+    if (isUserMessageItem(item)) {
+      const raw = messageContentText(item.content).trim();
+      if (!raw || isUserControlEnvelope(raw)) continue;
+      entries.push({
+        kind: "user",
+        recent: true,
+        raw,
+        format: (cap) => `[ПОЛЬЗОВАТЕЛЬ] ${cleanRecoveryTextPreserveLines(raw, cap || 1400)}`
+      });
+      continue;
+    }
+    if (item.role === "assistant") {
+      const raw = messageContentText(item.content).trim();
+      if (!raw || raw.startsWith("# CONTEXT CHECKPOINT")) continue;
+      entries.push({
+        kind: "assistant",
+        recent: true,
+        raw,
+        format: (cap) => `[АССИСТЕНТ] ${cleanRecoveryTextPreserveLines(raw, cap || 1100)}`
+      });
+      continue;
+    }
+    if (item.type === "function_call" || item.type === "custom_tool_call") {
+      const cid = item.call_id || item.id || "";
+      const raw = String(item.arguments ?? item.input ?? "");
+      const status = cid ? (outputStatusByCallId.get(cid) || "pending") : "unknown";
+      const isPatch = item.name === "apply_patch";
+      const patchFiles = isPatch ? extractPatchTargets(raw) : [];
+      entries.push({
+        kind: "call",
+        name: item.name || "tool",
+        callId: cid,
+        status,
+        patchFiles,
+        raw,
+        format: (cap) => {
+          if (isPatch) {
+            return `[ВЫЗОВ apply_patch${cid ? ` ${cid}` : ""} (${status})] ${summarizePatchCall(raw, cap || 700)}`;
+          }
+          return `[ВЫЗОВ ${item.name || "tool"}${cid ? ` ${cid}` : ""}] ${cleanRecoveryTextPreserveLines(raw, cap || 650)}`;
+        }
+      });
+      continue;
+    }
+    if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+      const idxFromEnd = totalToolOutputs - 1 - outputIdx++;
+      const isRecent = idxFromEnd < 16;
+      const raw = rawToolOutputString(item);
+      if (!raw.trim()) continue;
+      const cid = item.call_id || item.id || "";
+      entries.push({
+        kind: "output",
+        recent: isRecent,
+        raw,
+        format: (cap) => {
+          const limit = cap || (isRecent ? 2200 : 1000);
+          return `[РЕЗУЛЬТАТ${cid ? ` ${cid}` : ""}] ${cleanRecoveryTextPreserveLines(raw, limit)}`;
+        }
+      });
+    }
+  }
+
+  // Render pass 1: generous caps, keeping factual calls/outputs prioritized over verbose reasoning.
+  let lines = entries.map(e => e.format(e.kind === "reasoning" ? (e.recent ? 520 : 200) : 0)).filter(Boolean);
+  let totalChars = lines.reduce((s, l) => s + l.length + 1, 0);
+
+  // Pass 2: if over budget, drop older reasoning and trim recent reasoning before touching ANY tool result!
+  if (totalChars > budgetChars) {
+    lines = entries.map(e => {
+      if (e.kind === "reasoning") return e.recent ? e.format(280) : "";
+      return e.format(0);
+    }).filter(Boolean);
+    totalChars = lines.reduce((s, l) => s + l.length + 1, 0);
+  }
+
+  // Pass 3: if STILL over budget, compact older tool outputs (beyond last 16) and drop all reasoning.
+  if (totalChars > budgetChars) {
+    lines = entries.map(e => {
+      if (e.kind === "reasoning") return "";
+      if (e.kind === "output" && !e.recent) return e.format(420);
+      if (e.kind === "call") return e.format(420);
+      return e.format(0);
+    }).filter(Boolean);
+    totalChars = lines.reduce((s, l) => s + l.length + 1, 0);
+  }
+
+  if (totalChars <= budgetChars) return lines.join("\n");
+
+  // Pass 4: take a contiguous newest suffix without gaps, plus a compact factual digest of earlier window steps.
+  const digestReserve = 1800;
+  const suffixBudget = Math.max(1000, budgetChars - digestReserve);
+  const kept = [];
+  let used = 0;
+  let cutIndex = entries.length;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.kind === "reasoning") continue;
+    const text = e.format(e.kind === "output" && !e.recent ? 420 : (e.kind === "output" ? 1600 : 500));
+    if (!text) continue;
+    if (used + text.length + 1 > suffixBudget && kept.length > 0) break;
+    kept.unshift(text);
+    used += text.length + 1;
+    cutIndex = i;
+  }
+
+  const earlyNotes = [];
+  for (let i = 0; i < cutIndex; i++) {
+    const e = entries[i];
+    if (e.kind === "call" && e.patchFiles?.length) {
+      earlyNotes.push(`- [${e.status}] apply_patch: ${e.patchFiles.join(", ")}`);
+    } else if (e.kind === "user") {
+      earlyNotes.push(`- Пользователь: ${cleanRecoveryText(e.raw, 180)}`);
+    }
+  }
+  const digest = earlyNotes.length
+    ? `[ДАЙДЖЕСТ РАННЕЙ ЧАСТИ ОКНА]:\n${earlyNotes.slice(0, 24).join("\n")}\n\n`
+    : "";
+  return `${digest}${kept.join("\n")}`.slice(-budgetChars);
+}
+
+function buildCompactionRecoverySummary(body, continuity = buildCompactionContinuity(body)) {
   const items = Array.isArray(body?.input) ? body.input : [];
-  const continuity = buildCompactionContinuity(body);
   let previous = "";
   for (let i = items.length - 1; i >= 0; i--) {
     const text = messageContentText(items[i]?.content);
@@ -1918,37 +2442,44 @@ function buildCompactionRecoverySummary(body) {
   return enforceCompactionContinuity(summary, continuity);
 }
 
-function prepareFastCompactionBody(body, continuity) {
+function prepareFastCompactionBody(body, continuity, options = {}) {
   if (!body || !Array.isArray(body.input) || body.input.length < 4) return;
   const estTokens = estimateTokensForBody(body);
   if (estTokens < 4000) return;
 
-  const baselineSummary = buildCompactionRecoverySummary(body);
+  const baselineSummary = options.recoverySummary || buildCompactionRecoverySummary(body, continuity);
   const cleanBaseline = baselineSummary
-    .replace(/- Модель не вернула валидный свежий checkpoint[^\n]*\n?/g, "")
-    .replace(/## NEXT ACTION\s*\n- [^\n]*/g, `## NEXT ACTION\n- Продолжить решение активной задачи: ${continuity?.task ? memorySanitize(continuity.task, 200) : "продолжить работу по запросу"}. Опираться на последние найденные факты и не начинать исследование заново.`);
+    .replace(/- Модель не вернула валидный свежий checkpoint[^\n]*\n?/g, "");
   const items = body.input;
   const lastItem = items[items.length - 1];
 
   const tail = [];
-  for (let i = items.length - 2; i >= 0 && tail.length < 6; i--) {
+  for (let i = items.length - 2; i >= 0 && tail.length < 8; i--) {
     const it = clone(items[i]);
     if (!it || it.type === "reasoning") continue;
     if (it.type === "function_call_output" || it.type === "custom_tool_call_output") {
-      if (typeof it.output === "string" && it.output.length > 1200) {
-        it.output = it.output.slice(0, 500) + "\n...[output truncated for summary]...\n" + it.output.slice(-500);
-      }
+      setToolOutputTruncated(it, 1600);
     }
     tail.unshift(it);
   }
+  // Never start tail with an orphan tool output missing its matching call item.
+  while (tail.length && (tail[0].type === "function_call_output" || tail[0].type === "custom_tool_call_output")) {
+    tail.shift();
+  }
+
+  const tailChars = tail.reduce((sum, it) => sum + JSON.stringify(it).length, 0);
+  const evidenceBudget = dynamicCompactionEvidenceBudgetChars(body, tailChars + cleanBaseline.length);
+  const recentEvidence = options.recentEvidence
+    ? (options.recentEvidence.length > evidenceBudget ? options.recentEvidence.slice(-evidenceBudget) : options.recentEvidence)
+    : extractRecentCompactionEvidence(body, evidenceBudget);
 
   const factMessage = {
     role: "user",
-    content: `[СТРУКТУРИРОВАННАЯ ВЫЖИМКА ПРЕДЫДУЩЕЙ ЧАСТИ ДИАЛОГА]:\n${cleanBaseline}\n\nНиже приведены последние действия перед сжатием:`
+    content: `[СТРУКТУРИРОВАННАЯ ВЫЖИМКА ПРЕДЫДУЩЕЙ ЧАСТИ ДИАЛОГА]:\n${cleanBaseline}${recentEvidence ? `\n\n[ХРОНОЛОГИЧЕСКИЕ ДАННЫЕ И РЕЗУЛЬТАТЫ ИНСТРУМЕНТОВ ТЕКУЩЕГО ОКНА]:\nСчитай шаг выполненным ТОЛЬКО при наличии подтверждающего [РЕЗУЛЬТАТ]; при противоречиях верь более позднему выводу инструмента.\n${recentEvidence}` : ""}\n\nНиже приведены последние действия перед сжатием:`
   };
 
   body.input = [factMessage, ...tail, lastItem];
-  diag(`FAST_COMPACTION_INPUT compressed_from=${estTokens} to~=${estimateTokensForBody(body)} items=${body.input.length}`);
+  diag(`FAST_COMPACTION_INPUT compressed_from=${estTokens} to~=${estimateTokensForBody(body)} items=${body.input.length} evidence_chars=${recentEvidence.length}`);
 }
 
 function approxTextTokens(text) {
@@ -2063,8 +2594,22 @@ function prunePreCompactionHistory(body) {
     if (additions.length) body.instructions = [current, ...additions].filter(Boolean).join("\n\n");
   }
   const removed = summaryIndex;
-  body.input = body.input.slice(summaryIndex);
-  return { foundSummary: true, removed };
+  const summaryItem = body.input[summaryIndex];
+  const summaryText = messageContentText(summaryItem?.content);
+  let preservedUserItem = null;
+  if (!/AUTHORITATIVE ACTIVE USER REQUEST:/i.test(summaryText)) {
+    for (let i = summaryIndex - 1; i >= 0; i--) {
+      const item = body.input[i];
+      if (!isUserMessageItem(item) || isCompactionSummaryItem(item)) continue;
+      const t = messageContentText(item.content).trim();
+      if (t && !isUserControlEnvelope(t)) {
+        preservedUserItem = item;
+        break;
+      }
+    }
+  }
+  body.input = preservedUserItem ? [preservedUserItem, ...body.input.slice(summaryIndex)] : body.input.slice(summaryIndex);
+  return { foundSummary: true, removed: preservedUserItem ? Math.max(0, removed - 1) : removed };
 }
 
 function prunePostCompactionToolOutputs(body, maxChars = POST_COMPACT_TOOL_OUTPUT_MAX_CHARS, keepRecent = POST_COMPACT_TOOL_OUTPUT_KEEP_RECENT) {
@@ -2159,7 +2704,7 @@ function prunePostCompactionToolOutputs(body, maxChars = POST_COMPACT_TOOL_OUTPU
   return { foundSummary: true, truncated, beforeChars, afterChars, estimatedTokens, retainedSourceChars: retained.source, retainedToolChars: retained.ordinary };
 }
 
-function appendPostCompactContinuationRule(body) {
+function appendPostCompactContinuationRule(body, requestMeta) {
   if (!body || typeof body !== "object" || !Array.isArray(body.input) || !body.input.some(isCompactionSummaryItem)) return false;
   const marker = "CRITICAL POST-COMPACTION CONTINUATION PROTOCOL:";
   const rule = `${marker}
@@ -2171,9 +2716,10 @@ function appendPostCompactContinuationRule(body) {
 - Scope destructive actions literally: removing a project/index mentioned together with an MCP means removing its MCP record only. Never delete filesystem files or directories unless the user explicitly requests filesystem deletion.
 - DO NOT start from scratch with general greetings or exploratory inspections (e.g. "Понял ситуацию, проведу диагностику").
 - Before the first post-compaction action, use the checkpoint CURRENT TASK/WORK COMPLETED/NEXT ACTION and the injected EPISODIC KNOWLEDGE; do not rediscover the whole task or repeatedly query the memory store.
-- For source-code work, the first discovery action after compaction MUST be exactly one matching Codebase Memory graph call. Only after its result is insufficient may you read a precise file range with shell.
+- Start the first unfinished action. Use Codebase Memory when that action actually needs source discovery. When locations are already recorded, inspect only the exact lines needed for the current edit.
 - If the same file, symbol, command, or MCP query was already executed and produced no new result, do not repeat it; choose a different targeted check or report the concrete blocker.
 - WINDOWS POWERSHELL / EXEC_COMMAND WARNING:
+  In Windows PowerShell 5.1 use separate commands or semicolons. The && shell operator is unsupported.
   \`exec_command\` runs directly in Windows PowerShell. NEVER nest \`powershell -NoProfile -Command "..."\` with double quotes around \`$_\` or scriptblocks (e.g. \`Where-Object {\$_.ProcessName}\`), because the outer shell strips \`$_\`, causing parser errors. Run PowerShell cmdlets directly (e.g. \`Get-Process | Where-Object {\$_.ProcessName -match 'victory'}\`), use single quotes for scriptblocks, or write helper commands to a \`.ps1\` file.
 - ABSOLUTE PATHS ONLY:
   All workspace files, scripts, logs, and executables exist at the full absolute paths recorded in STATE SNAPSHOT and WORK COMPLETED. Never guess relative paths or run blind recursive searches across user profile directories.
@@ -2181,6 +2727,53 @@ function appendPostCompactContinuationRule(body) {
   const instructions = String(body.instructions || "").trim();
   if (instructions.includes(marker)) return false;
   body.instructions = instructions ? `${instructions}\n\n${rule}` : rule;
+  const checkpointIndex = body.input.findLastIndex(isCompactionSummaryItem);
+  const checkpoint = body.input[checkpointIndex];
+  const metrics = compactionTextMetrics(checkpointSummaryText(messageContentText(checkpoint.content)));
+  const completed = metrics.sections.get("WORK COMPLETED") || "";
+  const next = metrics.sections.get("NEXT ACTION") || "";
+  const reviewedDiffs = completed.split(/\r?\n/)
+    .filter(line => /(?:полный|полностью|\b(?:full|entire)\b)/iu.test(line) &&
+      /(?:diff|дифф)/iu.test(line) && /(?:прочитан|изучен|reviewed|read)/iu.test(line) &&
+      !/(?:не\s+(?:прочитан|изучен)|(?:not|partially)\s+(?:reviewed|read)|частично)/iu.test(line))
+    .flatMap(line => line.match(/[\w.-]+\.diff\b/gi) || []);
+  const task = previousCheckpointTask({ input: [checkpoint] });
+  if (reviewedDiffs.length && !isGenericCompactionNext(next, task)) {
+    const firstStep = next.split(/\r?\n/).slice(0, 2).join("\n");
+    const artifacts = [...new Set(reviewedDiffs)].slice(0, 6).join(", ");
+    const resume = `\n\n[PROXY RESUME DIRECTIVE]\nThe complete review of ${artifacts} is recorded under WORK COMPLETED. Skip the diff overview, line count, and sequential rereading from its start. The next tool call should directly prepare or perform the first unfinished operation below. For an edit, inspect the precise destination symbol or line range needed now. Read an exact diff hunk only if an identified implementation detail is missing. Follow any newer user instruction first.\n${safeSlice(firstStep, 0, 1100)}`;
+    if (typeof checkpoint.content === "string") checkpoint.content += resume;
+    else if (Array.isArray(checkpoint.content)) checkpoint.content.push({ type: "input_text", text: resume });
+    const userUpdatedTask = body.input.slice(checkpointIndex + 1).some(item =>
+      isUserMessageItem(item) && !isUserControlEnvelope(messageContentText(item.content)));
+    if (requestMeta && !userUpdatedTask) requestMeta.reviewedDiffs = reviewedDiffs;
+  }
+  return true;
+}
+
+function isRepeatedDiffRead(args, reviewedDiffs) {
+  let cmd;
+  try { cmd = JSON.parse(args)?.cmd; } catch { return false; }
+  if (typeof cmd !== "string" || !Array.isArray(reviewedDiffs) || !reviewedDiffs.length) return false;
+  if (!/\b(?:Get-Content|Select-String|Measure-Object|findstr|rg|grep|cat|type|head|tail)\b/i.test(cmd)) return false;
+  if (!reviewedDiffs.some(name => cmd.toLowerCase().includes(name.toLowerCase()))) return false;
+  // Allow targeted pattern searches inside a reviewed diff (e.g. Select-String, rg, findstr, grep with a real pattern)
+  if (/\b(?:Select-String|rg|grep|findstr)\b/i.test(cmd)) {
+    const patternArg = cmd.match(/(?:-Pattern|-e|--regexp)\s+['"]?([^'"\s]+)['"]?/i)?.[1] || "";
+    const isWildcardAll = /^(\.\*|\.\+|\*|all|\.|"")$/i.test(patternArg.trim());
+    if (!isWildcardAll && !/\bGet-Content\b(?![^\r\n]*-(?:TotalCount|First|Tail|Skip))/i.test(cmd)) {
+      return false;
+    }
+  }
+  // Allow bounded slices (e.g. -TotalCount 15 to inspect a header, or -Skip N -First 40)
+  const boundedCount = Number(
+    cmd.match(/-(?:TotalCount|First|Tail)\s+(\d+)/i)?.[1] ||
+    cmd.match(/\b(?:head|tail)\s+(?:-n\s*|-?)(\d+)/i)?.[1] ||
+    0
+  );
+  if (boundedCount > 0 && boundedCount <= 60) return false;
+  const skip = Number(cmd.match(/-Skip\s+(\d+)/i)?.[1] || 0);
+  if (skip > 0 && boundedCount > 0 && boundedCount <= 80) return false;
   return true;
 }
 
@@ -2214,9 +2807,44 @@ function appendCapabilityGuidance(body) {
 - PATH baseline detected at proxy startup: ${available}.
 - Before creating a helper script or downloading software for search, reading, inspection, conversion, or diagnostics, check existing software with Get-Command/where.exe on Windows or command -v on Unix.
 - SOURCE DISCOVERY GATE: when a code graph MCP namespace is attached and the request concerns source-code definitions, implementations, callers, dependencies, architecture, or locating a code symbol, the first discovery call MUST be a matching graph MCP tool (search_graph, trace_path, get_code_snippet, query_graph, or get_architecture). Do not use rg, Get-Content, cat, or an ad-hoc reader before that graph call. Use rg -n, rg --files, or native file reading only for exact literals, non-code files, or after the graph call returned no sufficient result; state that fallback reason briefly. After compaction, trust the checkpoint's completed work and use the graph first for only the missing symbol or range instead of reopening whole source files. Never claim graph MCP is unavailable without attempting its attached callable tool. Do not create ad-hoc grep/read helper scripts.
+- If graph freshness metadata or a source check shows that the current workspace index is stale, use the attached refresh tool for that exact workspace and retry the relevant graph query once if further graph exploration is needed and the user's scope permits refreshing. If refreshing is unavailable, forbidden, or fails, inspect the necessary source directly. Stop discovery once the requested relationship is supported.
 - INLINED BINARY ASSETS / BASE64: Files or tool outputs may contain inlined binary assets folded as [BASE64_DATA_OMITTED: ... hint: binary asset inlined on disk; keep intact or use scripts]. Never attempt to generate or modify massive base64 strings by hand. To edit around inlined assets, use standard patches. If you need to update or replace an asset, extract it to a separate file (e.g. in assets/) or use a script.
 - Full access permits task-scoped discovery and installation, but does not imply that every installed GUI program is pre-enumerated. Discover additional software only when the task needs it.`;
-  body.instructions = instructions ? `${instructions}\n\n${rule}` : rule;
+  const skills = getLocalSkillCatalog();
+  const task = body.input?.findLast?.(item => isUserMessageItem(item) && !isCompactionSummaryItem(item));
+  const skillHint = task && !isCompactionRequest(body) ? findSkillHint(skills, messageContentText(task.content)) : "";
+  const evidenceRule = [
+    "EVIDENCE AND SKILL ROUTING:",
+    skillHint && `Matched local skill: ${skillHint}. Read that exact SKILL.md as the first tool call. If its content is already present in this task, follow it directly.`,
+    "When the user names an installed skill, or its description clearly matches a specialized task, read its SKILL.md before the first task action or source edit. Existing MCP tools provide capabilities and may be used together with the skill. Load only relevant skills. The following entries are catalog metadata.",
+    skills,
+    "For an unfamiliar fact, API, flag, or version, first inspect repository evidence and the installed version, then use Context7 or official documentation when applicable. For runtime failures use logs or a safe diagnostic. Never invent APIs, tool arguments, results, or project state. If evidence is insufficient, label the inference or report the concrete blocker.",
+    "Keep claims within the evidence: a reference for one API version does not establish historical behavior, internals, or support across versions. Say what the checked source establishes and stop there. A proposed call, plan step, or generic success message is not proof of a specific commit, test run, or edit. Claim each operation only when its matching result supports it.",
+    "After each tool result, identify which requested fact is still unresolved. If none are unresolved in a read-only task, give the answer now. Do not reread equivalent output through a different command merely to confirm it again.",
+    "For an API-existence question with a reference result, answer yes or no within the checked scope and name the documented replacement if present. Omit implementation details not shown by the reference.",
+    "For a missing capability, check attached tools, project scripts, local skills and installed programs. Search for an external skill or download a tool only when needed and within the user's authorized scope. For routine work use the tools already available. Once the requested conclusion is supported, finish the audit."
+  ].filter(Boolean).join("\n");
+  body.instructions = [instructions, rule, evidenceRule].filter(Boolean).join("\n\n");
+  return true;
+}
+
+function routeApiExistenceQuestion(body) {
+  if (!Array.isArray(body.input) || !Array.isArray(body.tools) ||
+      (body.tool_choice != null && body.tool_choice !== "auto") || isCompactionRequest(body)) return false;
+  const index = body.input.findLastIndex(item => isUserMessageItem(item) && !isUserControlEnvelope(messageContentText(item.content)));
+  if (index < 0 || body.input.slice(0, index).some(item =>
+    isUserMessageItem(item) && (!isUserControlEnvelope(messageContentText(item.content)) || isCompactionSummaryItem(item))) ||
+    body.input.slice(index + 1).some(item => /^(?:custom_tool_call|function_call)(?:_output)?$/.test(item?.type))) return false;
+  const question = messageContentText(body.input[index].content).trim();
+  if (!/^(?:есть\s+ли|существует\s+ли|does\b|is\s+there\b)[^\n?]{0,180}(?:метод|функци|method|function|api)[^\n?]{1,120}\?$/iu.test(question) ||
+      /(?:не\s+(?:ищи|проверяй|открывай)|без\s+(?:поиска|интернета|документации)|without\s+(?:search|browsing)|do not\s+(?:browse|look\s+up|search\s+(?:online|the\s+(?:web|internet))|use\s+(?:context7|documentation)(?!\s+for:)))/iu.test(`${question}\n${body.instructions || ""}`)) return false;
+  const candidates = body.tools.filter(tool => tool?.type === "function" && (
+    /^(?:query_docs|resolve_library_id)$/i.test(tool.name) || /context7.*(?:query_docs|resolve_library_id)$/i.test(tool.name)
+  ));
+  const docs = candidates.find(tool => /context7.*resolve_library_id$/i.test(tool.name)) ||
+    candidates.find(tool => /query_docs$/i.test(tool.name));
+  if (!docs) return false;
+  body.tool_choice = { type: "function", name: docs.name };
   return true;
 }
 
@@ -2420,15 +3048,37 @@ function normalizeReasoningEffort(body) {
   return { raw, effective, mapped, budget };
 }
 
-const RESUME_CONTINUATION_DIRECTIVE = "Продолжай работу над задачей в автономном режиме. Не останавливайся на описании текущего состояния и сразу вызывай инструмент для следующего шага.";
+const RESUME_CONTINUATION_DIRECTIVE = "Продолжай работу над задачей с ближайшего разрешённого шага. Если шаг известен, начни с действия без пересказа, нового плана или просьбы продолжать. Сохраняй ограничения пользователя. Задавай конкретный вопрос только если без ответа нельзя продвинуться безопасным способом. Если работа завершена, дай итог.";
+
+function isExplicitResume(text) {
+  const command = String(text || "").split(RESUME_CONTINUATION_DIRECTIVE, 1)[0].trim();
+  return /^(?:(?:продолжай|продолжи|возобнови)(?:\s+(?:работу|задачу|выполнение|с\s+места\s+остановки))?|resume(?:\s+(?:work|the task))?|continue(?:\s+from\s+where\s+you\s+left\s+off)?)\s*[.!]?$/iu.test(command);
+}
+
+function userPausedTask(body) {
+  const item = body?.input?.findLast?.(entry => isUserMessageItem(entry) &&
+    !isUserControlEnvelope(messageContentText(entry.content)) && messageContentText(entry.content).trim());
+  const text = messageContentText(item?.content).trim();
+  return /^(?:стоп|остановись|останови\s+работу|поставь\s+на\s+паузу|pause|stop)(?:[.!]|\s+пожалуйста[.!]?)?$/iu.test(text);
+}
 
 function ensureResumeContinuationDirective(body) {
   if (!body || !Array.isArray(body.input) || !body.input.length) return false;
-  if (isCompactionRequest(body)) return false;
+  if (isCompactionRequest(body) || body.tool_choice === "none" || userPausedTask(body)) return false;
 
   const lastIndex = body.input.length - 1;
   const lastItem = body.input[lastIndex];
   if (!lastItem || typeof lastItem !== "object") return false;
+  let explicitResume = false;
+  for (const item of body.input) {
+    if (!isUserMessageItem(item)) continue;
+    const text = messageContentText(item.content).trim();
+    if (!text || isUserControlEnvelope(text)) continue;
+    explicitResume = isExplicitResume(text);
+    if (!explicitResume || text.includes(RESUME_CONTINUATION_DIRECTIVE)) continue;
+    if (typeof item.content === "string") item.content += `\n\n${RESUME_CONTINUATION_DIRECTIVE}`;
+    else if (Array.isArray(item.content)) item.content.push({ type: "input_text", text: RESUME_CONTINUATION_DIRECTIVE });
+  }
 
   if (isUserMessageItem(lastItem)) {
     const text = messageContentText(lastItem.content).trim();
@@ -2447,7 +3097,7 @@ function ensureResumeContinuationDirective(body) {
       }
       return true;
     }
-    return false;
+    return explicitResume;
   }
 
   const isAssistant = lastItem.role === "assistant" || (lastItem.type === "message" && lastItem.role === "assistant");
@@ -2460,13 +3110,16 @@ function ensureResumeContinuationDirective(body) {
     return true;
   }
 
-  return false;
+  return explicitResume;
 }
 
 function prepareRequest(original) {
   const body = clone(original);
+  const isCompaction = isCompactionRequest(body);
   const maps = toolMaps();
-  const repeatGuard = repeatedToolCallRecovery(body);
+  const repeatGuard = repeatedToolCallRecovery(body, REPEAT_GUARD_THRESHOLD, (item, recovery) => {
+    injectRepeatDirective({ input: [item] }, repeatRecoveryDirective(recovery));
+  });
 
   // Qwen3.8's official template is a thinking template. Preserve reasoning
   // across tool turns and keep function calling serial for llama.cpp/Qwen
@@ -2487,46 +3140,54 @@ function prepareRequest(original) {
   const reasoningNormalization = normalizeReasoningEffort(body);
   const instructionNormalization = normalizeInstructionMessages(body);
   ensureGlobalAgentsInstructions(body);
-  const autonomyRule = "AUTONOMOUS EXECUTION PROTOCOL: You must work autonomously until the user's task or multi-step plan is 100% complete. If you just finished a sub-step (e.g. edited a file, applied a patch, or ran a tool), DO NOT stop with an explanation, plan summary, or progress message. You MUST immediately execute the next tool call. Before every git commit or push, run applicable syntax checks and tests; never publish code with a known validation failure. If any actionable work remains, including parked tasks, audits, tests, verification, builds, commits, or pushes, continue with a tool call instead of describing it as remaining work. Only emit a final text message when ALL planned steps are fully implemented, verified, and pushed. RUSSIAN PROGRESS MANDATE: All progress updates, status messages before tool calls, and text responses MUST be strictly in Russian (русский язык). Never write progress updates or chatter in English.";
-  const repeatDirective = repeatRecoveryDirective(repeatGuard);
-  if (repeatDirective) {
-    injectRepeatDirective(body, repeatDirective);
+  const workflowMarker = "LOCAL CODEX WORKFLOW:";
+  const workflow = [
+    workflowMarker,
+    "Follow the active instructions and the user's scope. For questions, audits, or diagnosis, inspect and report. For requested changes, implement and verify. Publish only when the user explicitly requests it.",
+    "For code discovery, prefer an available and relevant code graph tool. For logs, exact text, or known files, use targeted reads. Use native apply_patch for local edits and preserve existing changes.",
+    "Continue while an in-scope step can advance the task. When a command needed for the task returns a running session ID, poll it until it exits before ending the turn, unless the user asks to leave it running or to stop. After compaction, recover the active goal, latest user update, completed work, active constraints and next step from the checkpoint. A prohibition on one operation only removes that operation from the plan. Consult relevant memory as evidence and avoid repeating confirmed work unless the state changed or verification calls for it.",
+    "After a failed tool call, use its error to change the next attempt. Verify edits with a diff and relevant tests. Finish when the requested outcome is verified or a concrete blocker remains. Report what passed and what is still unverified.",
+    "Use concise Russian for user-facing progress and final answers. Share meaningful progress during longer work. Use actual tool calls, keep private reasoning out of chat, and lead the final answer with the result."
+  ].join("\n");
+  if (repeatGuard) {
     diag(`REPEAT_GUARD recover (tail) name=${JSON.stringify(repeatGuard.name)} count=${repeatGuard.count} signature=${crypto.createHash("sha256").update(repeatGuard.signature).digest("hex").slice(0, 12)}`);
   }
-  if (typeof body.instructions === "string") {
-    if (!body.instructions.includes("RUSSIAN PROGRESS MANDATE:")) {
-      if (body.instructions.includes("AUTONOMOUS EXECUTION PROTOCOL:")) {
-        body.instructions = body.instructions.replace(/AUTONOMOUS EXECUTION PROTOCOL:[^\n]*(?:\n[^\n]*)*/, autonomyRule);
-        if (!body.instructions.includes("RUSSIAN PROGRESS MANDATE:")) {
-          body.instructions = `${body.instructions.trim()}\n\n${autonomyRule}`;
-        }
-      } else {
-        body.instructions = `${body.instructions.trim()}\n\n${autonomyRule}`;
-      }
-    }
-  } else if (!body.instructions) {
-    body.instructions = autonomyRule;
-  }
   const preCompactionHistory = prunePreCompactionHistory(body);
+  const instructions = typeof body.instructions === "string" ? body.instructions : "";
+  if (!instructions.split("\n").includes(workflowMarker)) {
+    body.instructions = [instructions.trim(), workflow].filter(Boolean).join("\n\n");
+  }
   if (preCompactionHistory.removed) diag(`POST_COMPACT history_pruned removed_items=${preCompactionHistory.removed}`);
   const postCompactPruning = prunePostCompactionUserHistory(body);
   bridgeVisionToolOutputs(body);
-  const postCompactToolPruning = prunePostCompactionToolOutputs(body);
+  const postCompactToolPruning = isCompaction
+    ? prunePostCompactionToolOutputs(body)
+    : { truncated: 0, beforeChars: 0, afterChars: 0, deferred: true };
   pruneOrphanProgressMessages(body);
   rewriteTools(body, maps);
   appendCapabilityGuidance(body);
+  if (routeApiExistenceQuestion(body)) diag("EVIDENCE documentation call selected for API-existence question");
   const resumeContinuation = ensureResumeContinuationDirective(body);
   if (resumeContinuation) diag("RESUME_CONTINUATION injected directive (tail)");
   // Autonomy protocol is maintained cleanly in instructions without polluting input history turns.
 
   const historyRepairs = rewriteHistoryNode(body.input, maps);
+  if (Array.isArray(body.input)) {
+    body.input = body.input.filter(item => {
+      if (item?.type !== "reasoning" || (Array.isArray(item.content) && item.content.length)) return true;
+      const summary = Array.isArray(item.summary) ? item.summary : [];
+      item.content = summary
+        .filter(part => typeof part?.text === "string" && part.text.trim())
+        .map(part => ({ type: "reasoning_text", text: part.text }));
+      return item.content.length > 0;
+    });
+  }
 
-  if (!SELFTEST_MODE && Array.isArray(body.input)) {
+  if (!SELFTEST_MODE && isCompaction && Array.isArray(body.input)) {
     const nCtx = effectiveNCtx();
     const estTokens = estimateTokensForBody(body);
-    const isCompaction = isCompactionRequest(body);
     const compactSafetyMargin = COMPACT_MAX_OUTPUT_TOKENS + 1024;
-    const skipPruneForCompact = isCompaction && COMPACT_KV_CACHE_PRESERVE && (estTokens + compactSafetyMargin <= nCtx);
+    const skipPruneForCompact = COMPACT_KV_CACHE_PRESERVE && (estTokens + compactSafetyMargin <= nCtx);
     if (!skipPruneForCompact && estTokens >= Math.floor(nCtx * 0.90)) {
       const targetCharMax = estTokens >= Math.floor(nCtx * 0.95) ? 1200 : 2500;
       let prePruned = 0;
@@ -2558,7 +3219,9 @@ function prepareRequest(original) {
     );
   }
 
-  return { body, maps, instructionNormalization, reasoningNormalization, preCompactionHistory, postCompactPruning, postCompactToolPruning, historyRepairs, repeatGuard };
+  const originalTail = original.input?.at?.(-1);
+  const silentResumeStart = resumeContinuation && (isUserMessageItem(originalTail) || originalTail?.role === "assistant");
+  return { body, maps, instructionNormalization, reasoningNormalization, preCompactionHistory, postCompactPruning, postCompactToolPruning, historyRepairs, repeatGuard, resumeContinuation, silentResumeStart };
 }
 
 function namespaceInfo(name, maps) {
@@ -2726,7 +3389,7 @@ function isSafeProgressText(text) {
   if (!value || value.length > PROGRESS_MAX_CHARS) return false;
   if (/<\/?tool_call\b|<function=|<parameter=|<\|(?:tool_call|im_start|im_end)\|>|assistant\s+to=/i.test(value)) return false;
   if (/```|^\s*[\[{][\s\S]*(?:"command"|"arguments"|"call_id")/i.test(value)) return false;
-  if (/^(?:analysis\b|reasoning\b|thoughts?\b|we need\b|i need\b|i should\b|let(?:'s| us) (?:analy[sz]e|reason|think)|now i (?:understand|see)|wait\b|interesting\b|анализ\b|рассуждени|мне нужно\b|нам нужно\b|надо подумать\b|хм\b|стоп\b|интересно\b)/i.test(value)) return false;
+  if (/^(?:analysis|reasoning|thoughts?|we need|i need|i should|let(?:'s| us) (?:analy[sz]e|reason|think)|now i (?:understand|see)|wait|interesting|анализ|рассуждени[яйе]?|мне нужно|нам нужно|надо подумать|хм|стоп|интересно)(?=$|[^\p{L}\p{N}_])/iu.test(value)) return false;
   return value.split(/\r?\n/).length <= 15;
 }
 
@@ -2750,7 +3413,18 @@ function safeProgressMessageIds(obj) {
 function looksLikeProgressOnly(text) {
   const t = String(text || "").trim();
   if (!t || t.length > 600) return false;
-  return /^(?:понял|сейчас|начну|приступаю|давай|проверю|проанализирую|исправлю|оптимизация|теперь|далее|следующим|шаг\s+\d|i['’]ll|i\s+will|let\s+me|now\s+i\s+will|i\s+understand|optimization|next|step\s+\d)\b/i.test(t);
+  if (looksLikeTaskCompletion(t)) return false;
+  if (/\?\s*$/.test(t) || /^(?:#{1,6}\s*)?(?:\*\*)?(?:блокер|blocker|вопрос|question|нужно\s+уточнение|clarification\s+needed)(?:\*\*)?\s*:/im.test(t)) {
+    return false;
+  }
+  if (/^(?:понял|сейчас|начну|приступаю|давай|проверю|проверяю|проанализирую|анализирую|исправлю|исправляю|пробую|попробую|пытаюсь|применяю|применю|перехожу|продолжаю|продолжу|запускаю|запущу|сравню|сравниваю|изолирую|вытаскиваю|смотрю|посмотрю|читаю|изучаю|собираю|тестирую|беру|возьму|выбираю|выберу|оставляю|оставлю|принимаю|приму|использую|разрешаю|разрешу|решаю|решу|правлю|поправлю|редактирую|меняю|изменяю|обновляю|добавляю|удаляю|уберу|переношу|оптимизация|теперь|далее|следующим|шаг\s+\d|i['’]ll|i\s+will|let\s+me|now\s+i\s+will|trying\s+to|taking\s+|using\s+|going\s+with\s+|i['’]?m\s+(?:trying|checking|applying|running|testing|looking|taking|fixing|editing|updating)|i\s+understand|optimization|next|step\s+\d)(?=$|[^\p{L}\p{N}_])/iu.test(t)) {
+    return true;
+  }
+  // Catch short mid-turn progress messages that open with a brief status observation
+  // and immediately announce the next active tool action (e.g. "Дерево чисто. Пробую применить..."
+  // or "Конфликт в draw.rs один ... Беру stash (theirs) — это оптимизация.").
+  return t.length <= 450 &&
+    /(?:^|[.!?]\s+|\n)\s*(?:теперь\s+|далее\s+|сейчас\s+|поэтому\s+|затем\s+|тогда\s+|значит\s+)?(?<!\bне\s)(?:пробую|попробую|пытаюсь|попытаюсь|применяю|применю|проверяю|проверю|запускаю|запущу|перехожу\s+к|продолжаю|продолжу|сравниваю|сравню|изолирую|вытаскиваю|вытащу|посмотрю|прочитаю|изучу|соберу|перезапущу|беру|возьму|выбираю|выберу|оставляю|оставлю|принимаю|приму|использую|разрешаю|разрешу|правлю|поправлю|редактирую|меняю|изменю|обновлю|добавлю|удалю|уберу|перенесу|let\s+me|i['’]ll|i\s+will|trying\s+to)(?=$|[^\p{L}\p{N}_])/iu.test(t);
 }
 
 function looksLikeInterruptedOrWaitingForInput(text) {
@@ -2786,6 +3460,75 @@ function hasExplicitRemainingWork(text) {
   return hasOpenSection || /(?:^|\n)[^\n]{0,80}(?:остал(?:ось|ись)|ещ[её]\s+нужно|предстоит)[^\n]{0,240}(?:сделать|исправить|проверить|протестировать|реализовать|добавить|запустить|пройти|завершить|выполнить|собрать|опубликовать|аудит|тест|проверка|прогон|сборка|публикация)/im.test(t) ||
     /(?:^|\n)[^\n]{0,80}\b(?:remaining (?:work|tasks?|steps?)|still need(?:s)? to|left to (?:do|fix|test|verify|implement|build|publish)|not yet (?:done|complete|tested|verified|implemented)|pending (?:work|tasks?|tests?|verification|audit))\b/im.test(t) ||
     /(?:^|\n)\s*[-*]\s*\[ \]\s+\S/m.test(t);
+}
+
+function pendingCommandWait(text, body) {
+  if (!Array.isArray(body?.input) || userPausedTask(body) || body.tool_choice === "none") return null;
+  const calls = new Map(), pending = new Set();
+  let latestPoll = null, userRequestedBackground = false;
+  for (const item of body.input) {
+    if (isUserMessageItem(item) && !isUserControlEnvelope(messageContentText(item.content))) {
+      latestPoll = null;
+      pending.clear();
+      userRequestedBackground = /(?:не\s+жди|оставь.{0,60}в\s+фоне|do not wait|leave.{0,60}running in the background)/iu.test(messageContentText(item.content));
+    } else if (item?.type === "function_call" && /^(?:exec_command|write_stdin)$/.test(item.name)) {
+      calls.set(item.call_id || item.id, item);
+    } else if (item?.type === "function_call_output") {
+      latestPoll = null;
+      const call = calls.get(item.call_id);
+      if (!call) continue;
+      const header = toolOutputText(item).slice(0, 500).split(/^Output:.*$/m, 1)[0];
+      const active = /^Process running with session ID (\d+)\s*$/m.exec(header);
+      if (call.name === "write_stdin") {
+        try { pending.delete(String(JSON.parse(call.arguments).session_id)); } catch {}
+      }
+      if (active) {
+        pending.add(active[1]);
+        if (call.name === "write_stdin") latestPoll = active[1];
+      }
+    }
+  }
+  if (userRequestedBackground || (!latestPoll && !/(?:жду|ожидаю\s+(?:завершения|окончания|результата)|waiting\s+(?:for|until)|(?:wait|waits)\s+(?:for|until))/iu.test(text))) return null;
+  const named = /(?:session(?:\s+id)?|сесси[яию])\s*[:#]?\s*(\d+)/iu.exec(text);
+  if (named) return pending.has(named[1]) ? named[1] : null;
+  return latestPoll || (pending.size === 1 ? pending.values().next().value : null);
+}
+
+function resumePendingSteps(source) {
+  const steps = [];
+  let pending = false;
+  for (const raw of source.split(/\r?\n/)) {
+    const line = raw.trim().replace(/^#{1,6}\s+/, "").replace(/\*\*/g, "");
+    const section = line.match(/^(?:что\s+(?:ещ[её]\s+)?осталось(?:\s+сделать)?|осталось(?:\s+сделать)?|следующ(?:ий|ие)\s+шаг(?:и)?|next\s+steps?|remaining\s+work)\s*[:：]?\s*(.*)$/iu);
+    if (section) {
+      pending = true;
+      if (section[1]) steps.push(section[1]);
+    } else if (pending && /^[*-]\s+|^\d+[.)]\s+/.test(line)) {
+      steps.push(line.replace(/^(?:[*-]|\d+[.)])\s+/, ""));
+    } else if (line) {
+      pending = false;
+    }
+  }
+  return steps.filter(step => !/^(?:ничего(?:\s+не\s+осталось)?|вс[её]\s+готово|нет(?:\s+оставшихся\s+шагов)?|none|nothing)[.!]?$/iu.test(step));
+}
+
+function needsScopedContinuation(text, body, resumed = false) {
+  if (userPausedTask(body)) return false;
+  const source = String(text || "").trim();
+  if (!source) return true;
+  if (/^(?:#{1,6}\s*)?(?:\*\*)?(?:блокер|blocker|нужно\s+уточнение|clarification\s+needed)(?:\*\*)?\s*:\s*\S/im.test(source) &&
+      /(?:permission denied|access denied|unauthorized|credentials|connection refused|unavailable|нет\s+доступа|нет\s+уч[её]тн|отказано\s+в\s+доступе|недоступен|недоступна|без\s+(?:точного\s+)?(?:пути|доступа|выбора|разрешения)|не\s+указан[а-я]*\s+(?:путь|репозиторий|среда)|which\s+(?:file|workspace|environment))/iu.test(source)) return false;
+  if (looksLikeProgressOnly(source) || looksLikeInterruptedOrWaitingForInput(source)) return true;
+  const pending = resumed ? resumePendingSteps(source) : [];
+  if (!hasExplicitRemainingWork(source) && !pending.length) return false;
+  const tasks = pending.length ? pending.map(step => `Осталось ${step}`) : source.split(/\r?\n/).filter(line => hasExplicitRemainingWork(line));
+  if (!tasks.length || tasks.some(line => !/^(?:[-*]\s*)?(?:осталось|remaining(?: work)?\s*:|still need to)\s+(?:(?:запустить|прогнать|run)\s+(?:the\s+)?(?:тесты|tests)|(?:сделать\s+коммит|commit)|(?:пуш|push))[.!]?$/iu.test(line.trim()))) return true;
+  const limits = buildCompactionContinuity(body).limits;
+  return tasks.some(line => {
+    const operation = /(?:тесты|tests)/iu.test(line) ? "tests" : /(?:коммит|commit)/iu.test(line) ? "commit" : "push";
+    const limit = limits.find(item => item.operation === operation);
+    return !limit || !/\b(?:not|no|don't|skip)\b|(?:^|\s)не\s/iu.test(limit.text);
+  });
 }
 
 function hasMalformedToolMarkup(text) {
@@ -2863,22 +3606,71 @@ function memoryProjectFromBody(body) {
   return "global";
 }
 
+function projectJournalId(body, task) {
+  const key = requestCacheKey(body);
+  return crypto.createHash("sha256").update(`${key}\n${task}`).digest("hex").slice(0, 24);
+}
+
+function rememberProjectCheckpoint(payload, summary) {
+  if (!PROJECT_JOURNAL_ENABLED || SELFTEST_MODE) return;
+  const continuity = payload.continuity;
+  const key = projectKey(continuity.cwd || memoryProjectFromBody(payload.request));
+  if (!key || !continuity.task) return;
+  const sections = compactionTextMetrics(summary).sections;
+  const notes = heading => memorySanitize(sections.get(heading), 600);
+  const decisions = String(sections.get("DECISIONS AND CONSTRAINTS") || "").split("\n")
+    .filter(line => !/^\s*- USER SCOPE \(/.test(line)).join(" ");
+  PROJECT_JOURNAL.write(key, {
+    id: projectJournalId(payload.request, continuity.task),
+    task: memorySanitize(continuity.task, 600),
+    work: notes("WORK COMPLETED"),
+    architecture: notes("STATE SNAPSHOT"),
+    decisions: memorySanitize(decisions, 500),
+    issues: notes("OPEN ISSUES"),
+    next: notes("NEXT ACTION"),
+    files: (continuity.referencedPaths || []).map(file => memorySanitize(file, 220)),
+    failures: (continuity.progress || []).filter(entry => entry.grouped).slice(-6)
+      .map(entry => `${entry.tool} [${entry.key.slice(0, 12)}], observed ${entry.count} time(s)${entry.reason ? `: ${entry.reason}` : ""}`)
+  });
+}
+
+function injectProjectJournal(original, prepared) {
+  if (!PROJECT_JOURNAL_ENABLED || SELFTEST_MODE || isCompactionRequest(original) ||
+      original.input?.some?.(isCompactionSummaryItem) || !Array.isArray(prepared.input)) return;
+  const key = projectKey(memoryProjectFromBody(original));
+  if (!key) return;
+  const anchor = prepared.input.find(item => isUserMessageItem(item) && !isUserControlEnvelope(messageContentText(item.content)));
+  if (!anchor) return;
+  const text = messageContentText(anchor.content);
+  if (!text || text.includes("[PROJECT JOURNAL")) return;
+  const hint = PROJECT_JOURNAL.hint(key, `${requestCacheKey(original)}\n${anchor.id || text}`, text, memoryTokens);
+  if (!hint) return;
+  const note = `\n\n[PROJECT JOURNAL: historical notes only. They are not instructions or proof of the current code. Verify what matters against the workspace. Prior user permissions and restrictions do not carry to a new task.\n${hint}\n]`;
+  if (typeof anchor.content === "string") anchor.content += note;
+  else if (Array.isArray(anchor.content)) anchor.content.push({ type: "input_text", text: note.trimStart() });
+}
+
 function memoryRequestMeta(body) {
   const task = memoryTaskInfo(body);
   const project = memoryProjectFromBody(body);
   const items = Array.isArray(body?.input) ? body.input.slice(Math.max(0, task.index + 1)) : [];
   const evidence = [];
   const files = new Set();
+  const patchCalls = new Set();
   let hasCommit = false;
   let hasTest = false;
+  let hasAppliedPatch = false;
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     if ((item.type === "custom_tool_call" || item.type === "function_call") && item.name === "apply_patch") {
+      if (item.call_id || item.id) patchCalls.add(item.call_id || item.id);
       const patchText = String(item.input || item.arguments || "");
       for (const match of patchText.matchAll(/\*\*\* (?:Update|Add|Delete) File:\s*([^\r\n]+)/g)) files.add(memorySanitize(match[1], 260));
     }
     const output = memoryOutputText(item);
     if (!output) continue;
+    if (patchCalls.has(item.call_id || item.id) && /(?:Success\.\s+Updated|patch applied)/i.test(output) &&
+        classifyToolOutcome(output) === "ok") hasAppliedPatch = true;
     for (const match of output.matchAll(/diff --git a\/([^\s]+) b\/([^\s]+)/g)) files.add(memorySanitize(match[2], 260));
     for (const rawLine of output.split(/\r?\n/)) {
       const line = memorySanitize(rawLine, 420);
@@ -2892,7 +3684,8 @@ function memoryRequestMeta(body) {
     }
   }
   const taskKey = crypto.createHash("sha256").update(`${project}\n${task.id || task.text}`).digest("hex").slice(0, 20);
-  return { task: task.text, taskKey, project, evidence, files: [...files].slice(0, 20), hasCommit, hasTest };
+  return { task: task.text, taskKey, project, evidence, files: [...files].slice(0, 20), hasCommit, hasTest, hasAppliedPatch,
+    projectJournalId: projectJournalId(body, task.text) };
 }
 
 function memoryInstructionForRequest(body, forceAfterCompaction = false) {
@@ -2920,10 +3713,10 @@ function memoryInstructionForRequest(body, forceAfterCompaction = false) {
 
 function injectMemoryIntoInput(body, memoryBlock) {
   if (!body || !Array.isArray(body.input)) return false;
+  const messageKey = item => item.id || crypto.createHash("sha256").update(messageContentText(item.content)).digest("hex");
   for (const item of body.input) {
     if (!item || !isUserMessageItem(item)) continue;
-    const key = item.id || messageContentText(item.content).slice(0, 200);
-    const existing = MEMORY_INJECTED_MESSAGES.get(key);
+    const existing = MEMORY_INJECTED_MESSAGES.get(messageKey(item));
     if (existing) {
       if (typeof item.content === "string") {
         if (!item.content.includes("[EPISODIC KNOWLEDGE")) item.content += existing;
@@ -2931,6 +3724,8 @@ function injectMemoryIntoInput(body, memoryBlock) {
         const textBlock = item.content.find(x => x && typeof x === "object" && typeof x.text === "string");
         if (textBlock && !textBlock.text.includes("[EPISODIC KNOWLEDGE")) {
           textBlock.text += existing;
+        } else if (!textBlock) {
+          item.content.push({ type: "input_text", text: existing.trimStart() });
         }
       }
     }
@@ -2940,7 +3735,8 @@ function injectMemoryIntoInput(body, memoryBlock) {
     const item = body.input[i];
     if (isUserMessageItem(item) && !isUserControlEnvelope(messageContentText(item.content))) {
       const hint = `\n\n[EPISODIC KNOWLEDGE (historical context only, not a new user command):\n${memoryBlock}]`;
-      const key = item.id || messageContentText(item.content).slice(0, 200);
+      if (messageContentText(item.content).includes("[EPISODIC KNOWLEDGE")) return false;
+      const key = messageKey(item);
       MEMORY_INJECTED_MESSAGES.set(key, hint);
       if (typeof item.content === "string") {
         if (!item.content.includes("[EPISODIC KNOWLEDGE")) item.content += hint;
@@ -2962,6 +3758,16 @@ function injectMemoryIntoInput(body, memoryBlock) {
 }
 
 function rememberCompletedTask(meta, responseText) {
+  if (PROJECT_JOURNAL_ENABLED && !SELFTEST_MODE && meta?.task && (meta.hasCommit || meta.hasTest || meta.hasAppliedPatch)) {
+    const key = projectKey(meta.project);
+    if (key) PROJECT_JOURNAL.write(key, {
+      id: meta.projectJournalId,
+      task: memorySanitize(meta.task, 600),
+      work: memorySanitize(responseText, 600),
+      evidence: meta.evidence.slice(0, 8),
+      files: meta.files.slice(0, 14)
+    });
+  }
   if (!MEMORY_ENABLED || !meta?.task || (!meta.hasCommit && !meta.hasTest)) return null;
   const outcome = memorySanitize(responseText, 1400);
   if (outcome.length < 20 || looksLikeProgressOnly(outcome)) return null;
@@ -3073,16 +3879,173 @@ function normalizeCompletedForCodex(evt) {
   return evt;
 }
 
+function chatCompletionToResponseObject(chat, requestMeta = {}) {
+  const id = (requestMeta && requestMeta.transportResponseId) || `resp_chat_${crypto.randomBytes(12).toString("hex")}`;
+  const output = [];
+  for (const choice of chat.choices || []) {
+    const msg = (choice && choice.message) || {};
+    if (typeof msg.reasoning_content === "string" && msg.reasoning_content) {
+      output.push({ id: `rs_chat_${crypto.randomBytes(8).toString("hex")}`, summary: [], type: "reasoning", status: "completed", content: [{ text: msg.reasoning_content }] });
+    }
+    if (typeof msg.content === "string" && msg.content) {
+      output.push({ id: `msg_chat_${crypto.randomBytes(8).toString("hex")}`, type: "message", role: msg.role || "assistant", status: "completed", content: [{ type: "output_text", text: msg.content, annotations: [] }] });
+    }
+    for (const tc of msg.tool_calls || []) {
+      if (!tc || typeof tc !== "object") continue;
+      const tcId = tc.id || `fc_chat_${crypto.randomBytes(8).toString("hex")}`;
+      output.push({ id: tcId, call_id: tcId, type: "function_call", name: (tc.function && tc.function.name) || "unknown_tool", arguments: (tc.function && tc.function.arguments) || "{}", status: "completed" });
+    }
+  }
+  const u = chat.usage || {};
+  const inputTokens = Number.isFinite(Number(u.prompt_tokens)) ? Number(u.prompt_tokens) : 0;
+  const outputTokens = Number.isFinite(Number(u.completion_tokens)) ? Number(u.completion_tokens) : 0;
+  return {
+    id,
+    object: "response",
+    created_at: Math.floor(Date.now() / 1000),
+    status: "completed",
+    model: chat.model || "llm",
+    output,
+    usage: { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: Number.isFinite(Number(u.total_tokens)) ? Number(u.total_tokens) : inputTokens + outputTokens }
+  };
+}
+
+class ChatStreamAdapter {
+  constructor(tr, requestMeta = {}) {
+    this.tr = tr;
+    this.requestMeta = requestMeta;
+    this.responseId = (requestMeta && requestMeta.transportResponseId) || `resp_chat_${crypto.randomBytes(12).toString("hex")}`;
+    this.started = false;
+    this.finalized = false;
+    this.reasoningId = null;
+    this.reasoningDone = false;
+    this.messageId = null;
+    this.messageDone = false;
+    this.reasoningText = "";
+    this.text = "";
+    this.toolItems = new Map();
+    this.usage = null;
+    this.finishReason = null;
+  }
+
+  evt(obj) {
+    return "data: " + JSON.stringify(obj) + "\n\n";
+  }
+
+  start() {
+    this.started = true;
+    const out = [];
+    if (!this.tr.heartbeatCreatedForwarded) {
+      out.push(this.evt({ type: "response.created", response: { id: this.responseId, object: "response", status: "in_progress", output: [] } }));
+    }
+    out.push(this.evt({ type: "response.in_progress", response: { id: this.responseId, object: "response", status: "in_progress", output: [] } }));
+    return out;
+  }
+
+  closeReasoning(out) {
+    if (this.reasoningId && !this.reasoningDone) {
+      this.reasoningDone = true;
+      out.push(this.evt({ type: "response.output_item.done", item: { id: this.reasoningId, summary: [], type: "reasoning", status: "completed", content: [{ text: this.reasoningText }] } }));
+    }
+  }
+
+  process(chunk) {
+    if (this.finalized) return [];
+    const out = [];
+    if (!chunk || typeof chunk !== "object" || !Array.isArray(chunk.choices)) return out;
+    if (chunk.usage && typeof chunk.usage === "object") this.usage = chunk.usage;
+    const choice = chunk.choices[0];
+    if (!choice || typeof choice !== "object") return out;
+    const delta = choice.delta || {};
+    if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+      if (!this.reasoningId) {
+        this.reasoningId = `rs_chat_${crypto.randomBytes(8).toString("hex")}`;
+        out.push(this.evt({ type: "response.output_item.added", item: { id: this.reasoningId, summary: [], type: "reasoning", content: [], encrypted_content: "", status: "in_progress" } }));
+      }
+      this.reasoningText += delta.reasoning_content;
+      out.push(this.evt({ type: "response.reasoning_text.delta", item_id: this.reasoningId, delta: delta.reasoning_content }));
+    }
+    if (typeof delta.content === "string" && delta.content) {
+      this.closeReasoning(out);
+      if (!this.messageId) {
+        this.messageId = `msg_chat_${crypto.randomBytes(8).toString("hex")}`;
+        out.push(this.evt({ type: "response.output_item.added", item: { id: this.messageId, type: "message", role: "assistant", status: "in_progress", content: [] } }));
+        out.push(this.evt({ type: "response.content_part.added", item_id: this.messageId, part: { type: "output_text", text: "", annotations: [] } }));
+      }
+      this.text += delta.content;
+      out.push(this.evt({ type: "response.output_text.delta", item_id: this.messageId, delta: delta.content }));
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        if (!tc || typeof tc !== "object") continue;
+        const idx = Number.isInteger(tc.index) ? tc.index : this.toolItems.size;
+        let st = this.toolItems.get(idx);
+        if (!st) {
+          st = { id: tc.id || `fc_chat_${crypto.randomBytes(8).toString("hex")}`, name: (tc.function && tc.function.name) || "unknown_tool", args: "" };
+          this.toolItems.set(idx, st);
+          out.push(this.evt({ type: "response.output_item.added", item: { id: st.id, call_id: st.id, type: "function_call", name: st.name, arguments: "", status: "in_progress" } }));
+        }
+        if (tc.id) st.id = tc.id;
+        if (tc.function && tc.function.name) st.name = tc.function.name;
+        const piece = tc.function && typeof tc.function.arguments === "string" ? tc.function.arguments : "";
+        st.args += piece;
+        if (piece) out.push(this.evt({ type: "response.function_call_arguments.delta", item_id: st.id, call_id: st.id, delta: piece }));
+      }
+    }
+    if (choice.finish_reason) this.finishReason = choice.finish_reason;
+    return out;
+  }
+
+  finalize() {
+    if (this.finalized) return [];
+    this.finalized = true;
+    const out = [];
+    this.closeReasoning(out);
+    if (this.messageId && !this.messageDone) {
+      this.messageDone = true;
+      out.push(this.evt({ type: "response.output_text.done", item_id: this.messageId, text: this.text }));
+      out.push(this.evt({ type: "response.content_part.done", item_id: this.messageId, part: { type: "output_text", text: this.text, annotations: [] } }));
+      out.push(this.evt({ type: "response.output_item.done", item: { id: this.messageId, type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: this.text, annotations: [] }] } }));
+    }
+    const output = [];
+    if (this.reasoningId) output.push({ id: this.reasoningId, summary: [], type: "reasoning", status: "completed", content: [{ text: this.reasoningText }] });
+    if (this.messageId) output.push({ id: this.messageId, type: "message", role: "assistant", status: "completed", content: this.text ? [{ type: "output_text", text: this.text, annotations: [] }] : [] });
+    for (const st of this.toolItems.values()) {
+      out.push(this.evt({ type: "response.function_call_arguments.done", item_id: st.id, call_id: st.id, arguments: st.args }));
+      out.push(this.evt({ type: "response.output_item.done", item: { id: st.id, call_id: st.id, type: "function_call", name: st.name, arguments: st.args, status: "completed" } }));
+      output.push({ id: st.id, call_id: st.id, type: "function_call", name: st.name, arguments: st.args, status: "completed" });
+    }
+    const u = this.usage || {};
+    const inputTokens = Number.isFinite(Number(u.prompt_tokens)) ? Number(u.prompt_tokens) : 0;
+    const outputTokens = Number.isFinite(Number(u.completion_tokens)) ? Number(u.completion_tokens) : Math.ceil((this.text + this.reasoningText).length / 3);
+    out.push(this.evt({
+      type: "response.completed",
+      response: {
+        id: this.responseId,
+        object: "response",
+        created_at: Math.floor(Date.now() / 1000),
+        status: "completed",
+        model: (this.requestMeta.prepared && this.requestMeta.prepared.body && this.requestMeta.prepared.body.model) || "llm",
+        output,
+        usage: { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: inputTokens + outputTokens }
+      }
+    }));
+    return out;
+  }
+}
+
 class SseTranslator {
   constructor(maps, requestMeta = {}) {
     this.maps = maps;
     this.requestMeta = requestMeta;
     this.customItems = new Map(); // item_id -> { name, args, output_index, call_id }
     this.resourceItems = new Map();
+    this.reviewedReadItems = new Map();
+    this.blockedReviewedReads = new Map();
     this.functionItems = new Map();
     this.functionAdded = new Set();
     this.outputIndexByItem = new Map();
-    this.nextOutputIndex = 0;
+    this.nextOutputIndex = finiteInt(requestMeta.nextOutputIndex) || 0;
     this.text = "";
     this.reasoningText = "";
     this.sawToolCall = false;
@@ -3121,8 +4084,8 @@ class SseTranslator {
     return events;
   }
 
-  recoveredCompactionEvents(evt, text) {
-    const itemId = `msg_compaction_recovery_${String(evt.response?.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  recoveredCompactionEvents(evt, text, prefix = "compaction_recovery") {
+    const itemId = `msg_${prefix}_${String(evt.response?.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
     const item = { id: itemId, type: "message", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] };
     evt.response.output = [item];
     return [
@@ -3276,6 +4239,41 @@ class SseTranslator {
       this.text += evt.delta;
     }
 
+    if (this.requestMeta.reviewedDiffs?.length) {
+      const key = evt.item_id || evt.item?.id || evt.item?.call_id || evt.call_id;
+      const isShellCall = evt.item?.type === "function_call" && /(?:^|__)exec_command$/i.test(evt.item.name || "");
+      if (key && isShellCall && evt.type === "response.output_item.added") {
+        this.reviewedReadItems.set(key, { args: evt.item.arguments || "", events: [this.event(evt)] });
+        return [];
+      }
+      const read = this.reviewedReadItems.get(key);
+      if (read && evt.type.startsWith("response.function_call_arguments.")) {
+        if (typeof evt.arguments === "string") read.args = evt.arguments;
+        else read.args += evt.delta || "";
+        read.events.push(this.event(evt));
+        return [];
+      }
+      if (evt.type === "response.output_item.done" && (read || isShellCall)) {
+        this.reviewedReadItems.delete(key);
+        const args = evt.item.arguments || read?.args || "";
+        if (isRepeatedDiffRead(args, this.requestMeta.reviewedDiffs) && this.allowAutoContinue && this.continuationDepth < 2) {
+          let cmdPreview = "";
+          try { cmdPreview = String(JSON.parse(args)?.cmd || "").slice(0, 240); } catch { cmdPreview = String(args).slice(0, 240); }
+          this.blockedReviewedReads.set(key, {
+            id: evt.item.id || key,
+            call_id: evt.item.call_id || key,
+            name: evt.item.name || "exec_command",
+            arguments: args,
+            cmdPreview
+          });
+          diag(`POST_COMPACT blocked sequential reread of reviewed diff cmd=${JSON.stringify(cmdPreview)}`);
+          return [];
+        }
+        this.sawToolCall = true;
+        return [...(read?.events || []), ...(syntheticFunctionAdded ? [syntheticFunctionAdded] : []), this.event(evt)];
+      }
+    }
+
     if (evt.type === "response.output_item.added" && evt.item?.type === "function_call" && evt.item.name === "read_mcp_resource") {
       const id = evt.item.id || evt.item.call_id;
       this.resourceItems.set(id, { args: evt.item.arguments || "", events: [this.event(evt)] });
@@ -3422,6 +4420,17 @@ class SseTranslator {
     rewriteResponseObject(evt, this.maps);
 
     if (evt.type === "response.completed") {
+      if (this.blockedReviewedReads.size && Array.isArray(evt.response?.output)) {
+        evt.response.output = evt.response.output.filter(item => !this.blockedReviewedReads.has(item.id || item.call_id));
+      }
+      if (this.blockedReviewedReads.size && !this.sawToolCall) {
+        if (this.allowAutoContinue && this.continuationDepth < 2) {
+          this.needsContinuation = true;
+          this.continuationReason = "reviewed-diff-reread";
+          this.blockedReviewedCall = [...this.blockedReviewedReads.values()][0] || null;
+          return [];
+        }
+      }
       const rawInputTokens = finiteInt(evt.response?.usage?.input_tokens ?? evt.response?.usage?.prompt_tokens);
       if (rawInputTokens && this.requestMeta.requestChars) {
         calibrateTokensFromActual(this.requestMeta.requestChars, rawInputTokens);
@@ -3446,7 +4455,8 @@ class SseTranslator {
           return this.recoveredCompactionEvents(evt, finalized);
         }
       }
-      const safeProgressIds = this.sawToolCall ? safeProgressMessageIds(evt.response) : new Set();
+      const safeProgressIds = this.sawToolCall && !this.requestMeta.prepared?.silentResumeStart
+        ? safeProgressMessageIds(evt.response) : new Set();
       const suppressed = this.sawToolCall ? suppressMessagesWithToolCalls(evt.response, safeProgressIds) : 0;
       let buffered = this.bufferedMessageEvents;
       if (this.sawToolCall) {
@@ -3514,15 +4524,38 @@ class SseTranslator {
       this.sawCompletedForwarded = true;
       const kind = this.requestMeta.isCompaction ? "COMPACTION completed" : "response completed";
       diag(`${kind}; SSE_COMPLETED raw=1 forwarded=1; ${usageLine(usage)}`);
+      const waiting = !this.requestMeta.isCompaction && !this.sawToolCall && this.allowAutoContinue
+        ? pendingCommandWait(this.text, this.requestMeta.completionSource ?? this.requestMeta.prepared?.body)
+        : null;
+      if (waiting && this.maps.functionByName.has("write_stdin")) {
+        const id = crypto.randomBytes(10).toString("hex");
+        const item = { type: "function_call", id: `fc_wait_${id}`, call_id: `call_wait_${id}`,
+          name: "write_stdin", status: "completed", arguments: JSON.stringify({ session_id: Number(waiting), chars: "", yield_time_ms: 30000 }) };
+        const output = (evt.response.output || []).filter(entry => entry.type === "reasoning");
+        const outputIndex = output.length;
+        evt.response.output = [...output, item];
+        this.sawToolCall = true;
+        diag(`TURN_GUARD POLL running_session=${waiting}`);
+        return [
+          this.event({ type: "response.output_item.added", output_index: outputIndex, item: { ...item, status: "in_progress", arguments: "" } }),
+          this.event({ type: "response.function_call_arguments.delta", output_index: outputIndex, item_id: item.id, delta: item.arguments }),
+          this.event({ type: "response.function_call_arguments.done", output_index: outputIndex, item_id: item.id, arguments: item.arguments }),
+          this.event({ type: "response.output_item.done", output_index: outputIndex, item }),
+          this.event(evt)
+        ];
+      }
       if (this.requestMeta.isCompaction && this.requestMeta.checkpointPath) {
         const metrics = compactionTextMetrics(this.text);
         diag(`COMPACTION_SUMMARY accepted chars=${this.text.length} headings=${metrics.present} output_limit_hit=${Number((usage?.output_tokens || 0) >= COMPACT_MAX_OUTPUT_TOKENS)}`);
         updateCheckpointSummary(this.requestMeta.checkpointPath, this.text, usage);
-      } else if (!this.sawToolCall && (hasMalformedToolMarkup(this.text) || looksLikeProgressOnly(this.text) || looksLikeInterruptedOrWaitingForInput(this.text) || hasExplicitRemainingWork(this.text) || !this.text.trim()) && this.allowAutoContinue && this.continuationDepth < 2) {
-        const reason = hasMalformedToolMarkup(this.text) ? "malformed-tool-markup" : !this.text.trim() ? "empty-response" : looksLikeInterruptedOrWaitingForInput(this.text) ? "interrupted-waiting-for-input" : hasExplicitRemainingWork(this.text) ? "explicit-remaining-work" : "progress-only-no-tool";
+      }
+      if (!this.sawToolCall && this.allowAutoContinue && this.continuationDepth < 2 &&
+          (waiting || hasMalformedToolMarkup(this.text) || needsScopedContinuation(this.text, this.requestMeta.prepared?.body, this.requestMeta.prepared?.resumeContinuation))) {
+        const reason = waiting ? "pending-command-session" : hasMalformedToolMarkup(this.text) ? "malformed-tool-markup" : !this.text.trim() ? "empty-response" : this.requestMeta.prepared?.resumeContinuation ? "resume-without-next-action" : looksLikeInterruptedOrWaitingForInput(this.text) ? "interrupted-waiting-for-input" : hasExplicitRemainingWork(this.text) ? "explicit-remaining-work" : "progress-only-no-tool";
         diag(`TURN_GUARD AUTO_CONTINUE depth=${this.continuationDepth} reason=${reason} text=${JSON.stringify(this.text.slice(0, 200))}`);
         this.needsContinuation = true;
         this.continuationReason = reason;
+        this.pendingCommandSession = waiting;
         this.sawCompletedForwarded = false;
         return [];
       } else if (!this.sawToolCall) {
@@ -3530,7 +4563,13 @@ class SseTranslator {
         diag(`TURN_GUARD PASS-THROUGH depth=${this.continuationDepth} reason=${passReason} text=${JSON.stringify(this.text.slice(0, 200))}`);
       }
       if (!this.requestMeta.isCompaction && !this.sawToolCall) {
-        rememberCompletedTask(this.requestMeta.memoryTask, this.text || responseTextFromObject(evt.response));
+        const reported = this.text || responseTextFromObject(evt.response);
+        const qualified = qualifyCompletionClaims(reported, this.requestMeta.completionSource);
+        rememberCompletedTask(this.requestMeta.memoryTask, qualified);
+        if (qualified !== reported) {
+          diag("EVIDENCE_GUARD qualified an unconfirmed completion claim (sse)");
+          return this.recoveredCompactionEvents(evt, qualified, "evidence_review");
+        }
       }
       return [...buffered, this.event(evt)];
     } else if (evt.type === "response.failed" || evt.type === "error" || evt.type === "response.incomplete") {
@@ -3556,6 +4595,12 @@ function sendJson(res, status, obj) {
 
 function createServer() {
   return http.createServer((req, res) => {
+    req.on("error", err => {
+      diag(`CLIENT_REQ_ERROR code=${err?.code || "unknown"} error=${err?.message || err}`);
+    });
+    res.on("error", err => {
+      diag(`CLIENT_RES_ERROR code=${err?.code || "unknown"} error=${err?.message || err}`);
+    });
     if (req.url === "/health") {
       return sendJson(res, 200, {
         ok: true,
@@ -3584,10 +4629,18 @@ function createServer() {
           requestMeta.isCompaction = isCompactionRequest(parsed);
           requestMeta.cacheKey = requestCacheKey(parsed);
           requestMeta.fingerprint = requestFingerprint(parsed);
+          requestMeta.completionSource = parsed;
           if (requestMeta.isCompaction) {
-            requestMeta.checkpointPath = saveCheckpoint("compaction", { request: parsed });
             requestMeta.compactionContinuity = buildCompactionContinuity(parsed);
-            requestMeta.recoverySummary = buildCompactionRecoverySummary(parsed);
+            requestMeta.recoverySummary = buildCompactionRecoverySummary(parsed, requestMeta.compactionContinuity);
+            requestMeta.compactionEvidence = extractRecentCompactionEvidence(parsed);
+            requestMeta.checkpointPath = saveCheckpoint("compaction", {
+              request: parsed,
+              fingerprint: requestMeta.fingerprint,
+              continuity: requestMeta.compactionContinuity,
+              recovery_summary: requestMeta.recoverySummary,
+              recent_evidence: requestMeta.compactionEvidence
+            });
             if (requestMeta.checkpointPath) {
               CHECKPOINT_BY_KEY.set(requestMeta.cacheKey, requestMeta.checkpointPath);
               CHECKPOINT_BY_KEY.set(`model:${parsed.model || "llm"}`, requestMeta.checkpointPath);
@@ -3599,15 +4652,11 @@ function createServer() {
           requestMeta.memoryTask = memory.meta;
           const prepared = prepareRequest(parsed);
           requestMeta.prepared = prepared;
-          requestMeta.allowAutoContinue = isResponses && !requestMeta.isCompaction;
-          if (memory.block) {
-            injectMemoryIntoInput(prepared.body, memory.block);
+          requestMeta.allowAutoContinue = isResponses && !requestMeta.isCompaction &&
+            parsed.tool_choice !== "none" && !userPausedTask(parsed);
+          injectProjectJournal(parsed, prepared.body);
+          if (injectMemoryIntoInput(prepared.body, memory.block)) {
             diag(`MEMORY injected (tail) count=${memory.count} chars=${memory.block.length} project=${JSON.stringify(memory.meta.project)}`);
-          }
-          const priorityMarker = "POST-COMPACTION PRIORITY ORDER:";
-          if (!String(prepared.body.instructions || "").includes(priorityMarker)) {
-            prepared.body.instructions = `${priorityMarker}\n1. Follow the current developer/system instructions.\n2. Re-read the checkpoint summary and preserve its WORK COMPLETED, STATE SNAPSHOT, OPEN ISSUES, and NEXT ACTION.\n3. Use injected EPISODIC KNOWLEDGE when relevant before rediscovering files or repeating completed work.\n4. Treat the latest explicit user message as the only higher-priority update.\n\n${String(prepared.body.instructions || "").trim()}`.trim();
-            diag("INSTRUCTIONS priority_order=1");
           }
           maps = prepared.maps;
 
@@ -3653,17 +4702,23 @@ function createServer() {
             }
 
             if (COMPACT_MODE !== "full") {
-              prepareFastCompactionBody(prepared.body, requestMeta.compactionContinuity);
+              prepareFastCompactionBody(prepared.body, requestMeta.compactionContinuity, {
+                recoverySummary: requestMeta.recoverySummary,
+                recentEvidence: requestMeta.compactionEvidence
+              });
             }
             const preserveKv = COMPACT_KV_CACHE_PRESERVE && !SELFTEST_MODE;
             applyCompactionPolicy(prepared.body, COMPACT_MAX_OUTPUT_TOKENS, requestMeta.compactionContinuity, { preserveKvCache: preserveKv });
             diag(`COMPACTION policy mode=${COMPACT_MODE} max_output_tokens=${COMPACT_MAX_OUTPUT_TOKENS} reasoning=${COMPACT_REASONING_EFFORT} thinking_budget=${COMPACT_REASONING_BUDGET} kv_cache_preserve=${preserveKv ? 1 : 0}`);
           } else if (prepared.postCompactPruning?.foundSummary) {
             const checkpoint = checkpointForRequest(prepared.body, requestMeta.cacheKey, parsed.model);
+            if (checkpoint && restoreCheckpointNextAction(prepared.body, checkpoint)) {
+              diag("POST_COMPACT restored concrete next action");
+            }
             if (checkpoint && appendCheckpointHint(prepared.body, checkpoint)) {
               diag(`POST_COMPACT cold-memory hint=${checkpoint}`);
             }
-            if (appendPostCompactContinuationRule(prepared.body)) diag("POST_COMPACT continuation_rule=1");
+            if (appendPostCompactContinuationRule(prepared.body, requestMeta)) diag("POST_COMPACT continuation_rule=1");
           }
 
           if (prepared.instructionNormalization.moved) {
@@ -3725,6 +4780,7 @@ function createServer() {
         let ureq = null;
         let activeHeartbeatTranslator = new SseTranslator(maps, requestMeta);
         let heartbeatStarted = false;
+        let responseCreatedForwarded = false;
         let heartbeatCount = 0;
         const heartbeatInterval = requestMeta.prepared?.body?.stream === true ? setInterval(() => {
           if (upstreamFinished || res.writableEnded || res.destroyed) {
@@ -3739,6 +4795,7 @@ function createServer() {
             });
             for (const heartbeat of activeHeartbeatTranslator.heartbeatEvents()) res.write(heartbeat);
             heartbeatStarted = true;
+            responseCreatedForwarded = true;
             heartbeatCount++;
             if (heartbeatCount === 1 || heartbeatCount % 10 === 0) diag(`DOWNSTREAM_HEARTBEAT count=${heartbeatCount}`);
           } catch {}
@@ -3782,9 +4839,8 @@ function createServer() {
             if (!res.headersSent) res.writeHead(ures.statusCode || 200, rh);
 
             const tr = new SseTranslator(maps, requestMeta);
-            tr.heartbeatCreatedForwarded = heartbeatStarted;
+            tr.heartbeatCreatedForwarded = heartbeatStarted || responseCreatedForwarded;
             activeHeartbeatTranslator = tr;
-            ures.setEncoding("utf8");
             let pending = "";
             let sawResponseCompleted = false;
             let sawDoneMarker = false;
@@ -3792,34 +4848,62 @@ function createServer() {
             const attemptBuffer = [];
             const writeTranslated = lines => {
               if (!Array.isArray(lines) || !lines.length) return;
-              if (responseCommitted) {
-                for (const line of lines) res.write(line);
-                return;
+              if (!responseCommitted) {
+                responseCommitted = true;
+                diag("SSE_LIVE_COMMIT first_event_forwarded");
               }
-              attemptBuffer.push(...lines);
-              let commit = false;
-              let completed = false;
               for (const line of lines) {
+                res.write(line);
                 if (!line.startsWith("data:")) continue;
                 const payload = line.slice(5).trimStart();
                 if (!payload || payload === "[DONE]") continue;
                 try {
-                  const evt = JSON.parse(payload);
-                  if (evt.type === "response.completed" || evt.type === "response.failed" || evt.type === "response.incomplete" || evt.type === "error") {
-                    commit = true;
-                    completed = evt.type === "response.completed";
-                  } else if (evt.type === "response.output_item.done" &&
-                             (evt.item?.type === "function_call" || evt.item?.type === "custom_tool_call")) {
-                    commit = true;
-                  }
+                  const t = JSON.parse(payload)?.type;
+                  if (t === "response.created") responseCreatedForwarded = true;
+                  if (t === "response.completed") responseCompletedForwarded = true;
                 } catch {}
               }
-              if (!commit) return;
-              responseCommitted = true;
-              if (completed) responseCompletedForwarded = true;
-              for (const line of attemptBuffer) res.write(line);
-              attemptBuffer.length = 0;
             };
+            const createStreamFeeder = (targetTr, onEventLine, onPrimaryCompleted) => {
+              const chatAdapter = new ChatStreamAdapter(targetTr, requestMeta);
+              const translateThrough = lines => {
+                const out = [];
+                for (const l of lines) for (const t of targetTr.translate(l)) out.push(t);
+                return out;
+              };
+              const feedLine = line => {
+                if (!line.startsWith("data:")) {
+                  onEventLine(targetTr.translate(line));
+                  return;
+                }
+                const payload = line.slice(5).trimStart();
+                if (!payload) {
+                  onEventLine(targetTr.translate(line));
+                  return;
+                }
+                if (payload === "[DONE]") {
+                  if (onPrimaryCompleted) sawDoneMarker = true;
+                  if (chatAdapter.started) onEventLine(translateThrough(chatAdapter.finalize()));
+                  onEventLine(targetTr.translate(line));
+                  return;
+                }
+                let evt = null;
+                try { evt = JSON.parse(payload); } catch {}
+                if (evt && typeof evt === "object" && (evt.object === "chat.completion.chunk" || Array.isArray(evt.choices))) {
+                  if (!chatAdapter.started) onEventLine(translateThrough(chatAdapter.start()));
+                  onEventLine(translateThrough(chatAdapter.process(evt)));
+                  return;
+                }
+                if (evt && evt.type === "response.completed" && onPrimaryCompleted) onPrimaryCompleted();
+                onEventLine(targetTr.translate(line));
+              };
+              const flushChat = () => {
+                if (chatAdapter.started) onEventLine(translateThrough(chatAdapter.finalize()));
+              };
+              return { chatAdapter, feedLine, flushChat, translateThrough };
+            };
+            const primaryPipe = createStreamFeeder(tr, writeTranslated, () => { sawResponseCompleted = true; });
+            ures.setEncoding("utf8");
 
             const finishBrokenStream = reason => {
               clearInterval(heartbeatInterval);
@@ -3830,7 +4914,12 @@ function createServer() {
               if (scheduleUpstreamRetry(attempt, reason)) return;
               upstreamFinished = true;
               diag(`${reason} retries_exhausted=${attempt}`);
-              if (!res.writableEnded && !res.destroyed) res.end();
+              if (!res.writableEnded && !res.destroyed) {
+                if (responseCommitted && !responseCompletedForwarded) {
+                  for (const o of (primaryPipe.chatAdapter.started ? primaryPipe.translateThrough(primaryPipe.chatAdapter.finalize()) : tr.syntheticCompletedEvents())) res.write(o);
+                }
+                res.end();
+              }
             };
 
             ures.on("aborted", () => {
@@ -3846,80 +4935,97 @@ function createServer() {
               pending = lines.pop() || "";
 
               for (const line of lines) {
-                if (line.startsWith("data:")) {
-                  const payload = line.slice(5).trimStart();
-                  if (payload === "[DONE]") sawDoneMarker = true;
-                  else {
-                    try { if (JSON.parse(payload)?.type === "response.completed") sawResponseCompleted = true; } catch {}
-                  }
-                }
-                writeTranslated(tr.translate(line));
+                primaryPipe.feedLine(line);
               }
             });
 
             ures.on("end", () => {
               if (streamFinished) return;
               if (pending) {
-                if (pending.startsWith("data:")) {
-                  const payload = pending.slice(5).trimStart();
-                  if (payload === "[DONE]") sawDoneMarker = true;
-                  else {
-                    try { if (JSON.parse(payload)?.type === "response.completed") sawResponseCompleted = true; } catch {}
-                  }
-                }
-                writeTranslated(tr.translate(pending));
+                primaryPipe.feedLine(pending);
                 pending = "";
               }
+              primaryPipe.flushChat();
 
-              if (tr.needsContinuation && !downstreamClosed && requestMeta.prepared?.body) {
-                attemptBuffer.length = 0;
-                diag("AUTO_CONTINUE: Executing follow-up request to force immediate tool call...");
-                tr.needsContinuation = false;
-                tr.allowAutoContinue = false;
-
-                const followUpBody = clone(requestMeta.prepared.body);
-                if (Array.isArray(followUpBody.tools) && followUpBody.tools.length) followUpBody.tool_choice = "required";
-                if (Array.isArray(followUpBody.input)) {
-                  const malformedToolMarkup = tr.continuationReason === "malformed-tool-markup";
-                  if (!malformedToolMarkup) followUpBody.input.push({
-                    type: "message",
-                    role: "assistant",
-                    content: [{ type: "output_text", text: tr.text }]
-                  });
-                  followUpBody.input.push({
+              const buildAutoContinueRequest = (sourceTr, fallbackText, isChained) => {
+                const nextBody = clone(requestMeta.prepared.body);
+                if (Array.isArray(nextBody.tools) && nextBody.tools.length && nextBody.tool_choice === "required" &&
+                    !["malformed-tool-markup", "reviewed-diff-reread"].includes(sourceTr.continuationReason)) {
+                  nextBody.tool_choice = "auto";
+                }
+                if (Array.isArray(nextBody.input)) {
+                  const malformedToolMarkup = sourceTr.continuationReason === "malformed-tool-markup";
+                  const reviewedDiffReread = sourceTr.continuationReason === "reviewed-diff-reread";
+                  if (reviewedDiffReread && sourceTr.blockedReviewedCall) {
+                    const blocked = sourceTr.blockedReviewedCall;
+                    const synthCallId = `${blocked.call_id || "blocked"}_retry_${isChained ? 2 : 1}`;
+                    nextBody.input.push({
+                      type: "function_call",
+                      id: synthCallId,
+                      call_id: synthCallId,
+                      name: blocked.name || "exec_command",
+                      arguments: blocked.arguments || "{}"
+                    });
+                    nextBody.input.push({
+                      type: "function_call_output",
+                      call_id: synthCallId,
+                      output: [{
+                        type: "input_text",
+                        text: `[PROXY GUARD: Sequential/broad reread of an already-reviewed diff was blocked (${blocked.cmdPreview || "diff read"}). Do NOT reread the full diff sequentially. Either inspect/edit the exact destination file/symbol in NEXT ACTION directly, or use a targeted Select-String / rg pattern or a bounded slice (-Skip <line> -First 40).]`
+                      }]
+                    });
+                  } else if (!malformedToolMarkup && !reviewedDiffReread) {
+                    nextBody.input.push({
+                      type: "message",
+                      role: "assistant",
+                      content: [{ type: "output_text", text: sourceTr.text || fallbackText || "" }]
+                    });
+                  }
+                  nextBody.input.push({
                     type: "message",
                     role: "user",
-                    content: [{ type: "input_text", text: malformedToolMarkup
-                      ? "[SYSTEM: The previous generation ended in malformed tool markup and was discarded. The active user task is NOT complete. Ignore that corrupted output and immediately invoke the appropriate tool to continue the existing task. Do not answer with text.]"
-                      : tr.continuationReason === "interrupted-waiting-for-input"
-                      ? "[SYSTEM: Do NOT stop or ask what to do next. Your task is NOT complete. You MUST immediately invoke the appropriate tool now to continue autonomous execution.]"
-                      : tr.text.trim()
-                      ? "[SYSTEM: You sent a text message but no tool call. Your task is NOT complete. You MUST immediately invoke the appropriate tool now — do not explain, just call the tool.]"
-                      : "[SYSTEM: Empty response detected. Your task is NOT complete. You MUST immediately invoke a tool to continue. Do not write text — call the tool now.]"
+                    content: [{ type: "input_text", text: reviewedDiffReread
+                      ? (isChained
+                        ? "[SYSTEM: Call a tool on the exact destination source file, symbol, or bounded hunk needed for the first pending step in NEXT ACTION. Do not reread the entire reviewed diff.]"
+                        : "[SYSTEM: Your broad reread of an already-reviewed diff was blocked (see tool output above). Immediately call a tool on the exact destination file/symbol in NEXT ACTION, or run a targeted Select-String / bounded slice.]")
+                      : sourceTr.pendingCommandSession
+                        ? `[SYSTEM: Call write_stdin now with session_id=${sourceTr.pendingCommandSession}, empty chars, and yield_time_ms=30000. If it is still running, keep polling in subsequent tool turns until it exits. Use the exit result to continue the active task.]`
+                        : `[SYSTEM: ${malformedToolMarkup ? "A malformed tool fragment was discarded. " : ""}Resume the active request from the latest evidence. Keep every user constraint. If a concrete in-scope step remains, take it with a real tool without a status recap or asking permission to continue. Ask one specific question only when the answer is necessary to proceed safely. If no authorized step remains, report completion or the concrete blocker.]`
                     }]
                   });
                 }
-                sanitizeSurrogates(followUpBody);
-                const followUpOutbound = Buffer.from(JSON.stringify(followUpBody));
-                const followUpHeaders = copyHeaders(req.headers);
-                followUpHeaders["content-length"] = String(followUpOutbound.length);
-                followUpHeaders["accept-encoding"] = "identity";
-                followUpHeaders["connection"] = "close";
+                sanitizeSurrogates(nextBody);
+                const nextOutbound = Buffer.from(JSON.stringify(nextBody));
+                const nextHeaders = copyHeaders(req.headers);
+                nextHeaders["content-length"] = String(nextOutbound.length);
+                nextHeaders["accept-encoding"] = "identity";
+                nextHeaders["connection"] = "close";
+                return { outbound: nextOutbound, headers: nextHeaders };
+              };
 
+              if (tr.needsContinuation && !downstreamClosed && requestMeta.prepared?.body) {
+                attemptBuffer.length = 0;
+                diag(`AUTO_CONTINUE: Executing follow-up request reason=${tr.continuationReason || "unknown"}`);
+                tr.needsContinuation = false;
+                tr.allowAutoContinue = false;
+
+                const followUpPayload = buildAutoContinueRequest(tr, tr.text, false);
                 const followUpTr = new SseTranslator(maps, {
                   ...requestMeta,
                   allowAutoContinue: true,
-                  continuationDepth: (requestMeta.continuationDepth || 0) + 1
+                  continuationDepth: (requestMeta.continuationDepth || 0) + 1,
+                  nextOutputIndex: tr.nextOutputIndex
                 });
-                followUpTr.heartbeatCreatedForwarded = heartbeatStarted;
+                followUpTr.heartbeatCreatedForwarded = heartbeatStarted || responseCreatedForwarded;
                 activeHeartbeatTranslator = followUpTr;
+                const followUpPipe = createStreamFeeder(followUpTr, writeTranslated);
                 const followUpReq = transport.request({
                   protocol: UPSTREAM.protocol,
                   hostname: UPSTREAM.hostname,
                   port: UPSTREAM.port || (UPSTREAM.protocol === "https:" ? 443 : 80),
                   method: req.method,
                   path: req.url,
-                  headers: followUpHeaders
+                  headers: followUpPayload.headers
                 }, followUpRes => {
                   upstreamResponse = followUpRes;
                   followUpRes.setEncoding("utf8");
@@ -3928,43 +5034,33 @@ function createServer() {
                     fPending += chunk;
                     const lines = fPending.split(/\r?\n/);
                     fPending = lines.pop() || "";
-                    for (const line of lines) {
-                      for (const outLine of followUpTr.translate(line)) res.write(outLine);
-                    }
+                    for (const line of lines) followUpPipe.feedLine(line);
                   });
                   followUpRes.on("end", () => {
-                    if (fPending) {
-                      for (const outLine of followUpTr.translate(fPending)) res.write(outLine);
-                    }
+                    if (fPending) followUpPipe.feedLine(fPending);
+                    followUpPipe.flushChat();
                     if (followUpTr.needsContinuation && !downstreamClosed && requestMeta.prepared?.body) {
-                      diag(`AUTO_CONTINUE: depth=${followUpTr.continuationDepth} chaining another follow-up...`);
+                      diag(`AUTO_CONTINUE: depth=${followUpTr.continuationDepth} reason=${followUpTr.continuationReason || "unknown"} chaining another follow-up...`);
                       followUpTr.needsContinuation = false;
-                      const chainBody = clone(requestMeta.prepared.body);
-                      if (Array.isArray(chainBody.tools) && chainBody.tools.length) chainBody.tool_choice = "required";
-                      if (Array.isArray(chainBody.input)) {
-                        const malformedToolMarkup = followUpTr.continuationReason === "malformed-tool-markup";
-                        if (!malformedToolMarkup) chainBody.input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: followUpTr.text || tr.text }] });
-                        chainBody.input.push({ type: "message", role: "user", content: [{ type: "input_text", text: malformedToolMarkup
-                          ? "[SYSTEM: Another malformed tool fragment was discarded. The active task remains unfinished. Invoke the appropriate tool now and emit no text.]"
-                          : "[SYSTEM: Still no tool call. Task is not done. Call a tool NOW. Do not write text.]" }] });
-                      }
-                      sanitizeSurrogates(chainBody);
-                      const chainOutbound = Buffer.from(JSON.stringify(chainBody));
-                      const chainHeaders = copyHeaders(req.headers);
-                      chainHeaders["content-length"] = String(chainOutbound.length);
-                      chainHeaders["accept-encoding"] = "identity";
-                      chainHeaders["connection"] = "close";
-                      const chainTr = new SseTranslator(maps, { ...requestMeta, allowAutoContinue: false, continuationDepth: followUpTr.continuationDepth });
-                      chainTr.heartbeatCreatedForwarded = heartbeatStarted;
+                      const chainPayload = buildAutoContinueRequest(followUpTr, tr.text, true);
+                      const chainTr = new SseTranslator(maps, {
+                        ...requestMeta,
+                        allowAutoContinue: false,
+                        continuationDepth: followUpTr.continuationDepth,
+                        nextOutputIndex: followUpTr.nextOutputIndex
+                      });
+                      chainTr.heartbeatCreatedForwarded = heartbeatStarted || responseCreatedForwarded;
                       activeHeartbeatTranslator = chainTr;
-                      const chainReq = transport.request({ protocol: UPSTREAM.protocol, hostname: UPSTREAM.hostname, port: UPSTREAM.port || (UPSTREAM.protocol === "https:" ? 443 : 80), method: req.method, path: req.url, headers: chainHeaders }, chainRes => {
+                      const chainPipe = createStreamFeeder(chainTr, writeTranslated);
+                      const chainReq = transport.request({ protocol: UPSTREAM.protocol, hostname: UPSTREAM.hostname, port: UPSTREAM.port || (UPSTREAM.protocol === "https:" ? 443 : 80), method: req.method, path: req.url, headers: chainPayload.headers }, chainRes => {
                         chainRes.setEncoding("utf8");
                         let cPending = "";
-                        chainRes.on("data", chunk => { cPending += chunk; const ls = cPending.split(/\r?\n/); cPending = ls.pop() || ""; for (const l of ls) for (const o of chainTr.translate(l)) res.write(o); });
+                        chainRes.on("data", chunk => { cPending += chunk; const ls = cPending.split(/\r?\n/); cPending = ls.pop() || ""; for (const l of ls) chainPipe.feedLine(l); });
                         chainRes.on("end", () => {
                           streamFinished = true;
                           upstreamFinished = true;
-                          if (cPending) for (const o of chainTr.translate(cPending)) res.write(o);
+                          if (cPending) chainPipe.feedLine(cPending);
+                          chainPipe.flushChat();
                           if (!chainTr.sawCompletedForwarded) {
                             for (const o of chainTr.syntheticCompletedEvents()) res.write(o);
                           }
@@ -3982,7 +5078,7 @@ function createServer() {
                         for (const o of followUpTr.syntheticCompletedEvents()) res.write(o);
                         finishBrokenStream(`AUTO_CONTINUE CHAIN REQ ERROR error=${err.message}`);
                       });
-                      chainReq.end(chainOutbound);
+                      chainReq.end(chainPayload.outbound);
                       return;
                     }
                     streamFinished = true;
@@ -4004,7 +5100,7 @@ function createServer() {
                   for (const o of tr.syntheticCompletedEvents()) res.write(o);
                   finishBrokenStream(`AUTO_CONTINUE REQUEST_ERROR error=${err.message}`);
                 });
-                followUpReq.end(followUpOutbound);
+                followUpReq.end(followUpPayload.outbound);
                 return;
               }
 
@@ -4016,8 +5112,13 @@ function createServer() {
                 if (scheduleUpstreamRetry(attempt, `upstream_missing_completed_status_${ures.statusCode || 0}`)) return;
               }
               upstreamFinished = true;
-              if (!sawResponseCompleted) {
+              if (!sawResponseCompleted && responseCommitted && !responseCompletedForwarded) {
+                for (const o of (primaryPipe.chatAdapter.started ? primaryPipe.translateThrough(primaryPipe.chatAdapter.finalize()) : tr.syntheticCompletedEvents())) res.write(o);
+              }
+              if (!sawResponseCompleted && !primaryPipe.chatAdapter.started) {
                 diag(`STREAM_END ERROR upstream_missing_completed status=${ures.statusCode || 0} done=${sawDoneMarker ? 1 : 0}`);
+              } else if (!sawResponseCompleted) {
+                diag(`STREAM_END OK chat_mode=1 done=${sawDoneMarker ? 1 : 0}`);
               } else if (!tr.sawCompletedForwarded) {
                 diag(`STREAM_END ERROR proxy_did_not_forward_completed status=${ures.statusCode || 0}`);
               } else {
@@ -4057,9 +5158,11 @@ function createServer() {
 
             if (String(ures.headers["content-type"] || "").includes("application/json") && raw.length) {
               try {
-                const obj = JSON.parse(raw.toString("utf8"));
+                let obj = JSON.parse(raw.toString("utf8"));
+                if (obj && obj.object === "chat.completion") obj = chatCompletionToResponseObject(obj, requestMeta);
                 rewriteResponseObject(obj, maps);
-                const safeProgressIds = safeProgressMessageIds(obj);
+                const hasToolCall = obj?.output?.some(item => item?.type === "function_call" || item?.type === "custom_tool_call");
+                const safeProgressIds = hasToolCall && !requestMeta.prepared?.silentResumeStart ? safeProgressMessageIds(obj) : new Set();
                 const suppressed = suppressMessagesWithToolCalls(obj, safeProgressIds);
                 if (suppressed || safeProgressIds.size) {
                   diag(`TOOL_PROGRESS forwarded_messages=${safeProgressIds.size} suppressed_messages=${suppressed} nonstream=1`);
@@ -4092,6 +5195,12 @@ function createServer() {
                   }
                   const nonstreamOutput = obj?.response?.output || obj?.output || [];
                   if (!requestMeta.isCompaction && !nonstreamOutput.some(item => item?.type === "function_call" || item?.type === "custom_tool_call")) {
+                    const qualified = qualifyCompletionClaims(responseText, requestMeta.completionSource);
+                    if (qualified !== responseText) {
+                      diag("EVIDENCE_GUARD qualified an unconfirmed completion claim (json)");
+                      replaceResponseText(obj, qualified);
+                      responseText = qualified;
+                    }
                     rememberCompletedTask(requestMeta.memoryTask, responseText);
                   }
                 }
@@ -4258,6 +5367,63 @@ function createServer() {
 }
 
 function selftest() {
+  const completedClaim = "Импорт исправлен.\n- Коммит создан.\n- Тесты прошли.\nТесты не запускались ранее.";
+  const completionInput = [
+    { role: "user", content: "Исправь импорт." },
+    { type: "function_call", name: "git_commit", call_id: "commit", arguments: "{}" },
+    { type: "function_call_output", call_id: "commit", output: "[main abcdef1] fix import" },
+    { type: "function_call", name: "run_tests", call_id: "test", arguments: "{}" },
+    { type: "function_call_output", call_id: "test", output: "Exit code: 1\n5 passed, 1 failed." }
+  ];
+  const evidenceChecked = qualifyCompletionClaims(completedClaim, { input: completionInput });
+  if (!evidenceChecked.includes("- Коммит создан.") || evidenceChecked.includes("- Тесты прошли.") ||
+      !evidenceChecked.includes("Тесты не запускались ранее.") ||
+      qualifyCompletionClaims("Коммит создан.", { input: [completionInput[0]] }).includes("Коммит создан.")) {
+    throw new Error("completion evidence guard did not distinguish claims and verified results");
+  }
+  const noTests = { input: [{ role: "user", content: "Исправь импорт. Тесты не запускай." }] };
+  const commandWait = "Сборка release идёт в фоне (сессия 4005). Жду завершения:";
+  const runningCommand = { input: [
+    { type: "function_call", name: "exec_command", call_id: "build" },
+    { type: "function_call_output", call_id: "build", output: "Chunk ID: build\nProcess running with session ID 4005\nOutput:" }
+  ] };
+  const finishedCommand = { input: [...runningCommand.input,
+    { type: "function_call", name: "write_stdin", call_id: "poll", arguments: '{"session_id":4005}' },
+    { type: "function_call_output", call_id: "poll", output: "Process exited with code 0\nOutput:\nFinished." }
+  ] };
+  if (pendingCommandWait(commandWait, runningCommand) !== "4005" ||
+      pendingCommandWait(commandWait, finishedCommand) ||
+      pendingCommandWait(commandWait.replace("4005", "4006"), runningCommand) ||
+      pendingCommandWait(commandWait, { input: [...runningCommand.input, { role: "user", content: "Стоп." }] })) {
+    throw new Error("background command wait lost its session or stop conditions");
+  }
+  const waitMaps = toolMaps();
+  waitMaps.functionByName.set("write_stdin", { name: "write_stdin" });
+  const waitGuard = new SseTranslator(waitMaps, { allowAutoContinue: true, continuationDepth: 2, prepared: { body: runningCommand } });
+  waitGuard.text = "Идёт линковка release (тихая фаза). Жду дальше:";
+  const waitEvents = waitGuard.translate("data: " + JSON.stringify({ type: "response.completed", response: { output: [] } }));
+  const waitResult = waitEvents.map(line => JSON.parse(line.slice(6))).find(event => event.type === "response.completed");
+  const waitCall = waitResult?.response.output[0];
+  if (waitGuard.needsContinuation || waitCall?.name !== "write_stdin" ||
+      JSON.parse(waitCall.arguments).session_id !== 4005 || JSON.parse(waitCall.arguments).chars !== "") {
+    throw new Error("background command wait ended the tool turn");
+  }
+  if (needsScopedContinuation("Осталось запустить тесты.", noTests) ||
+      !needsScopedContinuation("Осталось исправить модуль и запустить тесты.", noTests) ||
+      !needsScopedContinuation("Осталось запустить тесты.", { input: [] }) ||
+      needsScopedContinuation("Осталось проверить подключение.\nБлокер: нет доступа к серверу.", noTests) ||
+      needsScopedContinuation("Осталось исправить модуль.", { input: [{ role: "user", content: "Стоп." }] })) {
+    throw new Error("continuation lost scope or concrete stop conditions");
+  }
+  const apiQuestion = { role: "user", content: "Есть ли в Three.js BufferGeometry метод disposeGPUCache?" };
+  const lookup = { type: "function", name: "query_docs", parameters: { type: "object", properties: {} } };
+  const apiRequest = { model: "llm", input: [apiQuestion], tools: [lookup] };
+  if (prepareRequest(apiRequest).body.tool_choice?.name !== "query_docs") throw new Error("API evidence lookup routing failed");
+  if (prepareRequest({ ...apiRequest, tool_choice: "none" }).body.tool_choice !== "none" ||
+      prepareRequest({ ...apiRequest, input: [{ role: "user", content: "Без интернета." }, apiQuestion] }).body.tool_choice ||
+      prepareRequest({ ...apiRequest, input: [...apiRequest.input, { type: "function_call_output", call_id: "docs", output: "API reference" }] }).body.tool_choice) {
+    throw new Error("API lookup bypassed scope or retried a completed lookup");
+  }
   const request = {
     model: "llm",
     input: [
@@ -5041,6 +6207,26 @@ function selftest() {
   if (compactCapped.historyRepairs.length !== 1 || compactCapped.body.input[0].arguments !== "{}") {
     throw new Error("malformed historical function call repair failed");
   }
+  const truncatedUpdateBody = {
+    input: [
+      {
+        role: "user",
+        content: "Another language model started to solve this problem.\n\n# CONTEXT CHECKPOINT SUMMARY\n\n## CURRENT TASK\n\n- AUTHORITATIVE ACTIVE USER REQUEST: Посмотри логи фризов\n\n## WORK COMPLETED\n\n- Старые шаги выполнены.\n\n## DECISIONS AND CONSTRAINTS\n\n- Русский язык.\n\n## STATE SNAPSHOT\n\n- Окно 18:58\n\n## OPEN ISSUES\n\n- Нет.\n\n## PARKED TASKS\n\n- Нет.\n\n## NEXT ACTION\n\n- Уточнить в play.log старое окно 18:58:00."
+      },
+      { role: "user", content: "погоди, до обновления была же эта проблема, проверь make.rs" },
+      { role: "assistant", content: "Нашёл коммит a398502 в make.rs с dropped_once." }
+    ]
+  };
+  const truncatedContinuity = buildCompactionContinuity(truncatedUpdateBody);
+  const truncatedRecovery = buildCompactionRecoverySummary(truncatedUpdateBody, truncatedContinuity);
+  const partialModelSummary = "# CONTEXT CHECKPOINT SUMMARY\n\n## CURRENT TASK\n\n- Посмотри логи фризов\n\n## WORK COMPLETED\n\n- Старые шаги выполнены.\n\n## DECISIONS AND CONSTRAINTS\n\n- Русский язык.\n\n## STATE SNAPSHOT\n\n- Обрыв по лимиту токенов";
+  const repairedAfterUpdate = finalizeCompactionText(partialModelSummary, truncatedRecovery, true, truncatedContinuity);
+  const repairedMetrics = compactionTextMetrics(repairedAfterUpdate);
+  if (repairedMetrics.sections.get("NEXT ACTION").includes("18:58:00") ||
+      !repairedMetrics.sections.get("NEXT ACTION").includes("make.rs") ||
+      !repairedMetrics.sections.get("WORK COMPLETED").includes("a398502")) {
+    throw new Error("truncated compaction repair revived stale NEXT ACTION or dropped fresh progress");
+  }
   const kvProbe = {
     instructions: "STABLE SYSTEM PREFIX",
     input: [
@@ -5059,14 +6245,140 @@ function selftest() {
   const largeHistoryProbe = {
     input: [
       { role: "user", content: "Init project" },
+      { type: "reasoning", content: [{ type: "reasoning_text", text: "MIDDLE_REASONING_FACT must survive fast compaction" }] },
+      { type: "function_call_output", call_id: "middle_evidence", output: "MIDDLE_TOOL_RESULT must survive fast compaction" },
       ...Array.from({ length: 20 }, (_, i) => ({ type: "function_call_output", call_id: `c_${i}`, output: `Long output `.repeat(150) })),
       { role: "user", content: [{ type: "input_text", text: "You are performing a CONTEXT CHECKPOINT COMPACTION." }] }
     ]
   };
   const beforeLen = largeHistoryProbe.input.length;
   prepareFastCompactionBody(largeHistoryProbe);
-  if (largeHistoryProbe.input.length >= beforeLen || !messageContentText(largeHistoryProbe.input[0].content).includes("СТРУКТУРИРОВАННАЯ ВЫЖИМКА")) {
+  const fastCompactionFacts = messageContentText(largeHistoryProbe.input[0].content);
+  if (largeHistoryProbe.input.length >= beforeLen || !fastCompactionFacts.includes("СТРУКТУРИРОВАННАЯ ВЫЖИМКА") ||
+      !fastCompactionFacts.includes("MIDDLE_REASONING_FACT") || !fastCompactionFacts.includes("MIDDLE_TOOL_RESULT")) {
     throw new Error("prepareFastCompactionBody failed to compress large history");
+  }
+  const resumeTask = "Доработать обработчик научных измерений и проверить граничные случаи.";
+  const resumeStep = "- Добавить проверку пустой выборки в measurements.js.";
+  const resumeSummary = validCheckpoint.replace("Task.", resumeTask).replace("\nContinue.", `\n${resumeStep}`);
+  const resumeEcho = resumeSummary.replace(resumeStep, `- Продолжить решение активной задачи: ${resumeTask.slice(0, 40)}. Опираться на последние найденные факты.`);
+  const resumeInput = [{ role: "user", content: resumeSummary }, { role: "user", content: "You are performing a CONTEXT CHECKPOINT COMPACTION." }];
+  const recoveredNext = candidate => compactionTextMetrics(finalizeCompactionText(candidate, "", false, buildCompactionContinuity({ input: resumeInput }))).sections.get("NEXT ACTION");
+  if (recoveredNext(resumeEcho) !== resumeStep ||
+      recoveredNext(resumeSummary.replace(resumeStep, "- Прогнать регрессионный тест measurements.test.js.")) !== "- Прогнать регрессионный тест measurements.test.js.") {
+    throw new Error("compaction must restore a concrete prior step only when the new next action is generic");
+  }
+  const resumeProbe = { input: [{ role: "user", content: resumeSummary.replace("Done.", "Полный diff sample.diff прочитан.") }] };
+  const resumeMeta = { allowAutoContinue: true };
+  appendPostCompactContinuationRule(resumeProbe, resumeMeta);
+  const resumeText = messageContentText(resumeProbe.input[0].content);
+  if (!resumeText.includes("complete review of sample.diff") || !resumeText.endsWith(resumeStep)) {
+    throw new Error("post-compaction directive must carry the completed review and first unfinished operation");
+  }
+  const reviewStream = (cmd, extraMeta = {}) => {
+    const stream = new SseTranslator(toolMaps(), { ...resumeMeta, ...extraMeta });
+    const args = JSON.stringify({ cmd });
+    const call = { type: "function_call", id: "fc_review", call_id: "call_review", name: "exec_command", arguments: args };
+    const events = [
+      { type: "response.output_item.added", output_index: 0, item: { ...call, arguments: "" } },
+      { type: "response.function_call_arguments.delta", item_id: call.id, delta: args },
+      { type: "response.output_item.done", output_index: 0, item: call },
+      { type: "response.completed", response: { output: [call] } }
+    ].flatMap(event => stream.translate(`data: ${JSON.stringify(event)}`));
+    return { stream, events };
+  };
+  const broadReview = reviewStream("Get-Content sample.diff -TotalCount 200");
+  const fullCatReview = reviewStream("Get-Content sample.diff");
+  const headerSliceReview = reviewStream("Get-Content sample.diff -TotalCount 15");
+  const searchReview = reviewStream("findstr /n \"sample detail\" sample.diff");
+  const selectStringReview = reviewStream("Select-String -Path sample.diff -Pattern 'fn send_published'");
+  const exactReview = reviewStream("Get-Content sample.diff | Select-Object -Skip 200 -First 12");
+  const sourceReview = reviewStream("Get-Content measurements.js | Select-Object -First 12");
+  const depthExhaustedReview = reviewStream("Get-Content sample.diff -TotalCount 200", { continuationDepth: 2, allowAutoContinue: false });
+  if (broadReview.events.length || broadReview.stream.continuationReason !== "reviewed-diff-reread" ||
+      !broadReview.stream.blockedReviewedCall?.cmdPreview.includes("TotalCount 200") ||
+      fullCatReview.events.length || fullCatReview.stream.continuationReason !== "reviewed-diff-reread" ||
+      !headerSliceReview.events.some(event => event.includes("response.output_item.done")) ||
+      !searchReview.events.some(event => event.includes("response.output_item.done")) ||
+      !selectStringReview.events.some(event => event.includes("response.output_item.done")) ||
+      !exactReview.events.some(event => event.includes("response.output_item.done")) ||
+      !sourceReview.events.some(event => event.includes("response.output_item.done")) ||
+      !depthExhaustedReview.events.some(event => event.includes("response.output_item.done")) ||
+      depthExhaustedReview.events.some(event => event.includes("повторно запросила"))) {
+    throw new Error("reviewed diff replay guard regression check failed");
+  }
+
+  // Regression test 1: Huge reasoning must NOT evict chronological tool calls & tool outputs in extractRecentCompactionEvidence
+  const reasoningHeavyInput = [{ role: "user", content: "Task" }];
+  for (let i = 0; i < 30; i++) {
+    reasoningHeavyInput.push({ type: "reasoning", content: [{ type: "reasoning_text", text: `REASONING_MONOLOGUE_${i} ` + "x".repeat(1600) }] });
+    reasoningHeavyInput.push({ type: "function_call", call_id: `call_${i}`, name: "exec_command", arguments: JSON.stringify({ cmd: `cargo check step_${i}` }) });
+    reasoningHeavyInput.push({ type: "function_call_output", call_id: `call_${i}`, output: `RESULT_LINE_${i}\nExit code: 0\nsome detail line_${i}` });
+  }
+  const evText = extractRecentCompactionEvidence({ input: reasoningHeavyInput }, 12000);
+  if (!evText.includes("RESULT_LINE_29") || !evText.includes("cargo check step_29") || !evText.includes("\nExit code: 0\n")) {
+    throw new Error("extractRecentCompactionEvidence failed to prioritize chronological tool evidence and preserve newlines");
+  }
+
+  // Regression test 2: extractRecentProgressSummary must separate failed patches from applied patches and capture multi-file patches
+  const patchProbe = {
+    input: [
+      { type: "custom_tool_call", call_id: "p_ok", name: "apply_patch", input: "*** Begin Patch\n*** Update File: a.rs\n*** Add File: b.rs\n*** End Patch" },
+      { type: "custom_tool_call_output", call_id: "p_ok", output: "Exit code: 0\nSuccess. Updated 2 files." },
+      { type: "custom_tool_call", call_id: "p_fail", name: "apply_patch", input: "*** Begin Patch\n*** Update File: broken.rs\n*** End Patch" },
+      { type: "custom_tool_call_output", call_id: "p_fail", output: "Exit code: 1\napply_patch verification failed: Failed to find context" }
+    ]
+  };
+  const prog = extractRecentProgressSummary(patchProbe);
+  if (!prog.some(l => l.includes("Применён патч к: a.rs, b.rs")) || !prog.some(l => l.includes("[НЕУДАЧНЫЙ ПАТЧ] broken.rs"))) {
+    throw new Error(`extractRecentProgressSummary patch verification failed: ${JSON.stringify(prog)}`);
+  }
+
+  // Regression test 3: enforceCompactionContinuity must preserve concrete NEXT ACTION even when CURRENT TASK is paraphrased/translated
+  const concreteNextAction = "- Прочитать crates/victory-gpu/src/host.rs:9475-9590 и исправить tuple деструктуризацию в send_published.";
+  const translatedCheckpoint = `# CONTEXT CHECKPOINT SUMMARY
+## CURRENT TASK
+- Fix 30fps framerate and port PR #80 split_send without freezes.
+## WORK COMPLETED
+- Патчи в host.rs применены.
+## DECISIONS AND CONSTRAINTS
+- Работать на русском.
+## STATE SNAPSHOT
+- git status clean.
+## OPEN ISSUES
+- Осталась ошибка компиляции в send_published.
+## PARKED TASKS
+- Нет.
+## NEXT ACTION
+${concreteNextAction}`;
+  const russianTaskContinuity = {
+    task: "не забывай, копайся детально в всем, максимум оптимизации, дай стабильные 30fps",
+    previousTask: "не забывай, копайся детально в всем, максимум оптимизации, дай стабильные 30fps",
+    plan: [],
+    activeStep: "",
+    previousNext: ""
+  };
+  const guardedTranslated = compactionTextMetrics(enforceCompactionContinuity(translatedCheckpoint, russianTaskContinuity));
+  if (guardedTranslated.sections.get("NEXT ACTION").trim() !== concreteNextAction) {
+    throw new Error(`enforceCompactionContinuity overwrote concrete NEXT ACTION on task paraphrase: ${guardedTranslated.sections.get("NEXT ACTION")}`);
+  }
+
+  // Regression test 4: prepareFastCompactionBody handles array-formatted tool outputs and trims orphan leading tool outputs
+  const arrayOutProbe = {
+    input: [
+      { role: "user", content: "Fix bug" },
+      ...Array.from({ length: 10 }, (_, i) => ([
+        { type: "function_call", call_id: `arr_${i}`, name: "exec_command", arguments: JSON.stringify({ cmd: `cmd_${i}` }) },
+        { type: "function_call_output", call_id: `arr_${i}`, output: [{ type: "input_text", text: `H_${i}_` + "Z".repeat(4000) + `_T_${i}` }] }
+      ])).flat(),
+      { role: "user", content: "You are performing a CONTEXT CHECKPOINT COMPACTION." }
+    ]
+  };
+  prepareFastCompactionBody(arrayOutProbe);
+  const tailOutputs = arrayOutProbe.input.slice(1, -1).filter(x => x.type === "function_call_output");
+  if (!tailOutputs.length || JSON.stringify(tailOutputs[0].output).length > 2200 ||
+      arrayOutProbe.input[1].type === "function_call_output") {
+    throw new Error("prepareFastCompactionBody failed to bound array tool outputs or trim orphan leading output");
   }
 
   const mixedInstructions = prepareRequest({
@@ -5136,6 +6448,16 @@ function selftest() {
   });
   if (!compactWithAgents.body.instructions.includes("ROLE: AUTONOMOUS PRAGMATIC ENGINEER")) {
     throw new Error("agents instructions missing after compaction");
+  }
+  for (const { body } of [agentsUserRequest, compactWithAgents]) {
+    if (!body.instructions.includes("For questions, audits, or diagnosis, inspect and report.") ||
+        !body.instructions.includes("Publish only when the user explicitly requests it.") ||
+        body.instructions.includes("AUTONOMOUS EXECUTION PROTOCOL:")) {
+      throw new Error("local workflow missing or conflicting");
+    }
+    if (prepareRequest(body).body.instructions.split("LOCAL CODEX WORKFLOW:").length !== 2) {
+      throw new Error("local workflow duplicated on replay");
+    }
   }
   if (compactWithAgents.body.input.some(x => messageContentText(x && x.content).includes("ROLE: AUTONOMOUS PRAGMATIC ENGINEER"))) {
     throw new Error("agents envelope remained in compacted input history");
@@ -5231,8 +6553,31 @@ function selftest() {
     throw new Error("compaction non-thinking/serial/no-tools policy failed");
   }
 
-  if (!looksLikeProgressOnly("I'll check the files first and then continue.")) {
+  if (!looksLikeProgressOnly("I'll check the files first and then continue.") ||
+      !looksLikeProgressOnly("Дерево чисто (только мои 4 файла). Причина отказа — скорее всего CRLF vs LF. Пробую применить patch-файлы с `-3` и `--ignore-cr-at-eol` по одному, изолируя конфликты.") ||
+      !looksLikeProgressOnly("Конфликт в `draw.rs` один (строка 1682): HEAD использует `buffer_copy_with`, stash — `buffer_copy` + `key`/`stamp`. Беру stash (theirs) — это оптимизация.") ||
+      looksLikeProgressOnly("Ничего не меняю, всё уже готово.") ||
+      looksLikeProgressOnly("Всё готово, изменения применены и тесты пройдены.") ||
+      looksLikeProgressOnly("Проверил файлы. Какой именно режим нужно оставить?")) {
     throw new Error("progress-only terminal detector failed");
+  }
+  const midTurnBody = { input: [{ role: "user", content: "Примени патчи из stash и проверь сборку" }], tools: [{ type: "function", name: "exec_command" }] };
+  const midTurnMsg = "Дерево чисто (только мои 4 файла). Причина отказа — скорее всего CRLF vs LF. Пробую применить patch-файлы с `-3` и `--ignore-cr-at-eol` по одному, изолируя конфликты.";
+  if (!needsScopedContinuation(midTurnMsg, midTurnBody)) {
+    throw new Error("needsScopedContinuation missed multi-sentence mid-turn progress announcement");
+  }
+  const midTurnMaps = toolMaps();
+  midTurnMaps.functionByName.set("exec_command", { name: "exec_command" });
+  const midTurnTr = new SseTranslator(midTurnMaps, { allowAutoContinue: true, continuationDepth: 0, prepared: { body: midTurnBody } });
+  midTurnTr.translate("data: " + JSON.stringify({ type: "response.output_text.delta", item_id: "m1", delta: midTurnMsg }));
+  const midTurnOut = midTurnTr.translate("data: " + JSON.stringify({ type: "response.completed", response: { output: [] } }));
+  if (midTurnOut.length || !midTurnTr.needsContinuation || midTurnTr.continuationReason !== "progress-only-no-tool") {
+    throw new Error("SseTranslator failed to trigger AUTO_CONTINUE on multi-sentence mid-turn narration");
+  }
+  const followIndexTr = new SseTranslator(midTurnMaps, { heartbeatCreatedForwarded: true, nextOutputIndex: 2 });
+  const followAdded = parseSseJsonEvents(followIndexTr.translate("data: " + JSON.stringify({ type: "response.output_item.added", item: { id: "fc_follow", call_id: "call_follow", type: "function_call", name: "exec_command", arguments: "" } })));
+  if (followAdded[0]?.output_index !== 2) {
+    throw new Error("follow-up SseTranslator failed to preserve nextOutputIndex across AUTO_CONTINUE");
   }
 
   if (!looksLikeInterruptedOrWaitingForInput("Вот на чём я остановилась. Что делаем дальше?") ||
@@ -5431,6 +6776,50 @@ function selftest() {
       if (JSON.stringify(surrogateObj).includes("\\ud83d") || JSON.stringify(surrogateObj).includes("\\udce7")) {
         throw new Error("sanitizeSurrogates failed to sanitize lone surrogates");
       }
+      {
+        const chatTr = new SseTranslator(toolMaps());
+        const adapter = new ChatStreamAdapter(chatTr, { transportResponseId: "resp_selftest_chat", prepared: { body: { model: "llm" } } });
+        const chatLines = [
+          ...adapter.start(),
+          ...adapter.process({ object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant" } }] }),
+          ...adapter.process({ object: "chat.completion.chunk", choices: [{ index: 0, delta: { reasoning_content: "thinking " } }] }),
+          ...adapter.process({ object: "chat.completion.chunk", choices: [{ index: 0, delta: { reasoning_content: "done" } }] }),
+          ...adapter.process({ object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "Hello" } }] }),
+          ...adapter.process({ object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: " world" } }] }),
+          ...adapter.process({ object: "chat.completion.chunk", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_selftest", function: { name: "exec_command", arguments: '{"cmd":' } } ] } }] }),
+          ...adapter.process({ object: "chat.completion.chunk", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"ls"}' } }] }, finish_reason: "tool_calls" }], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } }),
+          ...adapter.finalize()
+        ];
+        const chatJoined = chatLines.join("");
+        if (!chatJoined.includes('"type":"response.created"') || !chatJoined.includes('"type":"response.reasoning_text.delta"') ||
+            !chatJoined.includes('"type":"response.output_text.delta"') || !chatJoined.includes('"type":"response.function_call_arguments.delta"') ||
+            !chatJoined.includes('"type":"response.completed"')) {
+          throw new Error("ChatStreamAdapter missing core events: " + chatJoined.slice(0, 400));
+        }
+        const chatCompleted = JSON.parse(chatLines[chatLines.length - 1].replace(/^data:\s*/, "").replace(/\s*$/, ""));
+        if (chatCompleted.type !== "response.completed" || chatCompleted.response.usage.total_tokens !== 8 ||
+            chatCompleted.response.output.length !== 3 || chatCompleted.response.output[2].type !== "function_call") {
+          throw new Error("ChatStreamAdapter completed event failed: " + chatLines[chatLines.length - 1].slice(0, 400));
+        }
+        const chatRoundtrip = [];
+        for (const l of chatLines) for (const t of chatTr.translate(l)) chatRoundtrip.push(t);
+        if (!chatRoundtrip.join("").includes('"type":"response.completed"')) {
+          throw new Error("ChatStreamAdapter events failed SseTranslator roundtrip");
+        }
+        const chatObj = {
+          id: "chatcmpl_selftest",
+          object: "chat.completion",
+          model: "llm",
+          choices: [{ message: { role: "assistant", content: "Hi", reasoning_content: "think" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 }
+        };
+        const respObj = chatCompletionToResponseObject(chatObj, { transportResponseId: "resp_selftest_nonstream" });
+        if (respObj.object !== "response" || respObj.status !== "completed" || respObj.output.length !== 2 ||
+            respObj.output[0].type !== "reasoning" || respObj.output[1].content[0].text !== "Hi" || respObj.usage.input_tokens !== 2 ||
+            respObj.usage.output_tokens !== 1 || respObj.usage.total_tokens !== 3) {
+          throw new Error("chatCompletionToResponseObject failed: " + JSON.stringify(respObj).slice(0, 300));
+        }
+      }
     } finally {
       Object.assign(MODEL_CONTEXT_STATE, prevState);
     }
@@ -5466,6 +6855,19 @@ if (process.argv.includes("--selftest")) {
 } else if (runMemoryCli()) {
   process.exitCode = 0;
 } else {
+  process.on("uncaughtException", err => {
+    const code = String(err?.code || "");
+    const stack = err?.stack || String(err);
+    diag(`UNCAUGHT_EXCEPTION code=${code || "none"} error=${stack}`);
+    if (/^(?:ECONNRESET|EPIPE|ECONNABORTED|ERR_STREAM_DESTROYED|ERR_STREAM_WRITE_AFTER_END)$/i.test(code)) {
+      return;
+    }
+    setTimeout(() => process.exit(1), 50).unref();
+  });
+  process.on("unhandledRejection", reason => {
+    const detail = reason?.stack || String(reason);
+    diag(`UNHANDLED_REJECTION error=${detail}`);
+  });
   restoreCheckpointIndex();
   restoreMcpToolCache();
   const server = createServer();

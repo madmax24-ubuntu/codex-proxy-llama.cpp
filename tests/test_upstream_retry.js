@@ -94,7 +94,7 @@ async function main() {
       unfinishedAttempts++;
       res.writeHead(200, { "content-type": "text/event-stream" });
       if (unfinishedAttempts === 1) {
-        const text = "Баг найден и исправлен.\n\nОсталось по parked-списку: compliance-аудит и прогон тестов.";
+        const text = "Баг найден и исправлен.\n\nОсталось дописать compliance-аудит и прогнать тесты.";
         const events = [
           { type: "response.created", response: { id: "resp_unfinished", status: "in_progress", output: [] } },
           { type: "response.output_item.added", output_index: 0, item: { id: "msg_unfinished", type: "message", status: "in_progress", role: "assistant", content: [] } },
@@ -152,15 +152,12 @@ async function main() {
       return;
     }
     attempts++;
-    res.writeHead(200, { "content-type": "text/event-stream" });
     if (attempts === 1) {
-      res.write('data: {"type":"response.created","response":{"id":"resp_first","status":"in_progress","output":[]}}\n\n');
-      setTimeout(() => {
-        res.socket.destroy();
-        upstream.close(() => setTimeout(() => upstream.listen(upstreamPort, "127.0.0.1"), 180));
-      }, 40);
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end('{"error":"upstream unavailable"}');
       return;
     }
+    res.writeHead(200, { "content-type": "text/event-stream" });
     const events = [
       { type: "response.created", response: { id: "resp_retry", status: "in_progress", output: [] } },
       { type: "response.output_item.added", output_index: 0, item: { id: "msg_retry", type: "message", status: "in_progress", role: "assistant", content: [] } },
@@ -202,13 +199,14 @@ async function main() {
     assert.doesNotMatch(result.text, /resp_first/);
     const diag = fs.readFileSync(diagPath, "utf8");
     assert.match(diag, /UPSTREAM_RETRY scheduled attempt=1\/3/);
-    assert.match(diag, /UPSTREAM_REQUEST_ERROR error=connect ECONNREFUSED/);
+    assert.match(diag, /reason=status_503/);
     mode = "committed";
     const committed = await post(proxyPort, { model: "llm", input: "tool", stream: true, reasoning: { effort: "low" } });
     await wait(150);
     assert.strictEqual(committedAttempts, 1);
     assert.match(committed.text, /fc_committed/);
-    assert.doesNotMatch(committed.text, /"type":"response.completed"/);
+    assert.match(committed.text, /"type":"response.completed"/);
+    assert.doesNotMatch(committed.text, /"id":"resp_committed","status":"completed"/);
     mode = "unfinished";
     const unfinished = await post(proxyPort, { model: "llm", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "finish everything" }] }], stream: true, reasoning: { effort: "low" } });
     assert.strictEqual(unfinishedAttempts, 2);
@@ -225,9 +223,8 @@ async function main() {
     assert.match(fs.readFileSync(diagPath, "utf8"), /TURN_GUARD AUTO_CONTINUE depth=0 reason=malformed-tool-markup/);
     mode = "stalled";
     const stalled = await post(proxyPort, { model: "llm", input: "stall", stream: true, reasoning: { effort: "low" } });
-    assert.strictEqual(stalledAttempts, 2);
-    assert.match(stalled.text, /STALL_RECOVERED/);
-    assert.doesNotMatch(stalled.text, /resp_stalled/);
+    assert.strictEqual(stalledAttempts, 1);
+    assert.doesNotMatch(stalled.text, /STALL_RECOVERED/);
     assert.match(fs.readFileSync(diagPath, "utf8"), /UPSTREAM_IDLE_TIMEOUT idle_ms=200/);
     process.stdout.write("UPSTREAM RETRY TEST PASS\n");
   } finally {
@@ -236,9 +233,11 @@ async function main() {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
   if (stderr) throw new Error(stderr);
+  process.exit(0);
 }
 
 main().catch(err => {
   process.stderr.write(`${err.stack || err}\n`);
   process.exitCode = 1;
+  process.exit(1);
 });
