@@ -70,12 +70,20 @@ class InstallerTests(unittest.TestCase):
                 codex_home=temp, proxy_host="127.0.0.1", proxy_port=18181, context_window=32768,
                 usable_context=32000, effective_percent=95, auto_compact=24000, profile="generic",
                 language="", non_interactive=True, skip_probe=True, force=False, dry_run=True,
-                vision=False,
+                vision=False, subagents=True, user_input=True, windows_mxc=True,
             )
             settings = install.build_settings(args)
         self.assertEqual(settings.model, "offline-model")
         self.assertEqual(settings.usable_context, 32000)
         self.assertEqual(settings.input_modalities, ["text"])
+        config = install.render_config(settings)
+        self.assertIn("multi_agent = true", config)
+        self.assertIn("max_concurrent_threads_per_session = 1", config)
+        self.assertIn("max_depth = 1", config)
+        self.assertIn('default_subagent_reasoning_effort = "low"', config)
+        self.assertIn("default_mode_request_user_input = true", config)
+        self.assertIn('default_permissions = ":workspace"', config)
+        self.assertIn('sandbox = "mxc"', config)
 
 
 if __name__ == "__main__":

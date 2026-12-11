@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 
-VERSION = "1.0.1"
+VERSION = "1.0.5"
 MARKER = "generated_by_codex_proxy_llama_cpp"
 
 
@@ -41,6 +41,9 @@ class Settings:
     thinking_mode: str
     reasoning_budgets: dict[str, int]
     input_modalities: list[str]
+    subagents: bool = False
+    user_input: bool = False
+    windows_mxc: bool = False
 
 
 def request_json(url: str, timeout: float = 10) -> dict[str, Any]:
@@ -141,7 +144,7 @@ def detect_profile(model_id: str, requested: str) -> str:
 
 def profile_defaults(profile: str) -> tuple[list[str], str, str, dict[str, int]]:
     if profile == "qwen":
-        return ["low", "medium", "xhigh"], "xhigh", "qwen", {"low": 1024, "medium": 4096, "high": 0, "xhigh": 6144}
+        return ["low", "medium", "xhigh"], "xhigh", "qwen", {"low": 1024, "medium": 2048, "high": 0, "xhigh": 4096}
     return ["low", "medium", "high"], "high", "generic", {"low": 0, "medium": 0, "high": 0, "xhigh": 0}
 
 
@@ -171,6 +174,11 @@ def render_config(settings: Settings) -> str:
         "before token 2000, and finish it with a complete sentence. Do not expose chain-of-thought, "
         "call tools, or continue implementation."
     )
+    instructions = language_instruction(settings.language)
+    if settings.subagents:
+        instructions += "\nUse at most one subagent for a bounded independent review when requested or when a second opinion materially helps. Give it success criteria, verify its findings, and close it. Do not have both agents edit the same files."
+    if settings.user_input:
+        instructions += "\nAsk a focused question via request_user_input when a consequential choice depends on the user. Continue directly when available evidence resolves the choice."
     lines = [
         f"# {MARKER} = {toml_string(VERSION)}",
         f"model = {toml_string(settings.model)}",
@@ -186,14 +194,14 @@ def render_config(settings: Settings) -> str:
         f"model_auto_compact_token_limit = {settings.auto_compact}",
         'model_auto_compact_token_limit_scope = "total"',
         "tool_output_token_limit = 20000",
-        f"developer_instructions = {toml_string(language_instruction(settings.language))}",
+        f"developer_instructions = {toml_string(instructions.strip())}",
         f"compact_prompt = {toml_string(compact_prompt)}",
         'web_search = "disabled"',
         "",
         "[features]",
         "apply_patch_streaming_events = true",
         "enable_request_compression = false",
-        "multi_agent = false",
+        f"multi_agent = {str(settings.subagents).lower()}",
         "shell_snapshot = false",
         "tool_search = false",
         "tool_search_always_defer_mcp_tools = false",
@@ -209,7 +217,15 @@ def render_config(settings: Settings) -> str:
         "stream_idle_timeout_ms = 900000",
         "",
     ]
-    if os.name == "nt":
+    if settings.user_input:
+        lines.insert(lines.index("[features]") + 1, "default_mode_request_user_input = true")
+    if settings.subagents:
+        lines.extend(["[agents]", "max_concurrent_threads_per_session = 1", "max_depth = 1",
+                      'default_subagent_reasoning_effort = "low"', ""])
+    if settings.windows_mxc:
+        lines.insert(1, 'default_permissions = ":workspace"')
+        lines.extend(["[windows]", 'sandbox = "mxc"', ""])
+    elif os.name == "nt":
         lines.extend(["[windows]", 'sandbox = "elevated"', ""])
     return "\n".join(lines)
 
@@ -289,7 +305,6 @@ def proxy_environment(settings: Settings) -> dict[str, str]:
         "CODEX_REASONING_BUDGET_HIGH": str(settings.reasoning_budgets["high"]),
         "CODEX_REASONING_BUDGET_XHIGH": str(settings.reasoning_budgets["xhigh"]),
         "CODEX_COMPACT_MAX_OUTPUT_TOKENS": "4096",
-        "CODEX_COMPACT_REASONING_BUDGET": "0",
         "CODEX_COMPACT_TASK_ANCHOR_MAX_CHARS": "8000",
         "CODEX_POST_COMPACT_OLD_USER_TOKEN_LIMIT": "0",
         "CODEX_POST_COMPACT_TOOL_OUTPUT_MAX_CHARS": "4000",
@@ -449,7 +464,8 @@ def build_settings(args: argparse.Namespace) -> Settings:
     capabilities = {str(value).lower() for value in selected.get("capabilities", [])}
     modalities = ["text", "image"] if args.vision or "multimodal" in capabilities or "vision" in capabilities else ["text"]
     return Settings(upstream, model_id, display_name, codex_home, args.proxy_host, port, live, usable,
-                    advertised, percent, auto_compact, profile, language, effort, levels, thinking_mode, budgets, modalities)
+                    advertised, percent, auto_compact, profile, language, effort, levels, thinking_mode, budgets, modalities,
+                    subagents=args.subagents, user_input=args.user_input, windows_mxc=args.windows_mxc)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -467,6 +483,9 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--profile", choices=["auto", "qwen", "generic"], default="auto")
     result.add_argument("--language", default="")
     result.add_argument("--vision", action="store_true", help="declare image input support in the Codex model catalog")
+    result.add_argument("--subagents", action="store_true", help="enable one native Codex subagent at a time")
+    result.add_argument("--user-input", action="store_true", help="enable native clarification cards in Default mode")
+    result.add_argument("--windows-mxc", action="store_true", help="configure MXC with Workspace permissions on compatible Windows Codex")
     result.add_argument("--non-interactive", action="store_true")
     result.add_argument("--skip-probe", action="store_true", help="configure an offline server; requires --model and --context-window")
     result.add_argument("--force", action="store_true", help="back up and replace existing generated files")

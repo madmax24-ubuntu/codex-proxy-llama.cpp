@@ -48,7 +48,9 @@ The proxy cannot add tool-calling ability to a model that does not have it. Mode
 
 ## Tested Codex & Model compatibility
 
-- **Tested Codex Release:** Codex CLI `0.151.0-alpha.7.2` and portable Codex IDE extension `openai.chatgpt-26.825.51511` on Windows.
+- **Tested Windows setup:** Codex core `0.177.1` with portable IDE extension `openai.chatgpt-26.825.51511`. Compatibility with other Codex versions is not guaranteed. Windows MXC is configured in Codex itself.
+
+The installer accepts `--subagents` for one native Codex subagent at a time (Low reasoning, no nesting), `--user-input` for clarification cards in Default mode, and `--windows-mxc` for Workspace permissions with MXC on compatible Windows builds. These options configure Codex and require an installed core that supports them. With one llama.cpp slot, delegation adds a second opinion and shares the same generation capacity.
 - **Tested Model:** Extensively verified in multi-step agentic production sessions on **Qwen 3.8-27B** (27.3B parameters, `Q3_K - Large` quantization, 120,064 token context window in llama.cpp).
 - **Stability & Performance:** Stable 1.0 release verified with 100% prompt cache hit rate during continuous iterative development, file editing, and MCP execution.
 
@@ -148,7 +150,7 @@ The auto-compaction threshold stays below the effective limit to leave room for 
 
 ## Qwen profile
 
-The Qwen profile enables `enable_thinking` and `preserve_thinking` template arguments, maps stale Codex `high` effort to `xhigh`, uses bounded reasoning budgets, disables thinking during compaction, and serializes tool calls for parser reliability.
+The Qwen profile uses per-response reasoning budgets of 1,024 tokens for Low, 2,048 for Medium, and 4,096 for Extra High. It sends `high` for Medium when llama.cpp advertises `high` but lacks `medium`, maps legacy Codex `high` to `xhigh`, disables thinking during compaction, and serializes tool calls for parser reliability. Existing launchers with explicit budget overrides retain those values.
 
 The generic profile does not inject model-specific chat-template arguments or reasoning budgets.
 

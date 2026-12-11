@@ -21,7 +21,7 @@ import urllib.request
 import zipfile
 
 def _get_codex_home() -> str:
-    return os.environ.get("CODEX_HOME", r"C:\Users\maksk\Desktop\vscode\codex-home")
+    return os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
 
 def _get_skills_dir() -> str:
     return os.path.join(_get_codex_home(), "skills")

@@ -35,12 +35,12 @@ const { createSkillCatalog, findSkillHint } = require("./local_skill_catalog");
 const { ProjectJournal, projectKey } = require("./project_journal");
 const getLocalSkillCatalog = createSkillCatalog(process.env.CODEX_HOME || __dirname);
 
-const VERSION = "1.0.4";
+const VERSION = "1.0.5";
 const SELFTEST_MODE = process.argv.includes("--selftest");
 
 const HOST = process.env.CODEX_PROXY_HOST || "127.0.0.1";
 const PORT = Number(process.env.CODEX_PROXY_PORT || "8181");
-const UPSTREAM = new URL(process.env.LLAMA_UPSTREAM || "http://100.89.167.43:8080");
+const UPSTREAM = new URL(process.env.LLAMA_UPSTREAM || "http://127.0.0.1:8080");
 const DEBUG = /^(1|true|yes)$/i.test(process.env.CODEX_PROXY_DEBUG || "");
 const DIAG_PATH = process.env.CODEX_PROXY_DIAG || path.join(__dirname, "proxy-v16.log");
 const THINKING_MODE = String(process.env.CODEX_THINKING_MODE || "qwen").toLowerCase();
@@ -53,16 +53,14 @@ const POST_COMPACT_PRUNE_TRIGGER_TOKENS = Math.max(1000, Number(process.env.CODE
 const POST_COMPACT_TOOL_OUTPUT_KEEP_RECENT = Math.max(1, Math.min(8, Number(process.env.CODEX_POST_COMPACT_TOOL_OUTPUT_KEEP_RECENT || "2") || 2));
 const ENABLE_POST_COMPACT_TOOL_PRUNE = !/^(0|false|no)$/i.test(process.env.CODEX_ENABLE_POST_COMPACT_TOOL_PRUNE || "0");
 const COMPACT_MAX_OUTPUT_TOKENS = Math.max(1024, Number(process.env.CODEX_COMPACT_MAX_OUTPUT_TOKENS || "6144") || 6144);
-const COMPACT_REASONING_EFFORT = String(process.env.CODEX_COMPACT_REASONING_EFFORT || "low").toLowerCase();
-const COMPACT_REASONING_BUDGET = Math.max(0, Number(process.env.CODEX_COMPACT_REASONING_BUDGET || "0") || 0);
 const COMPACT_TASK_ANCHOR_MAX_CHARS = Math.max(2000, Math.min(20000, Number(process.env.CODEX_COMPACT_TASK_ANCHOR_MAX_CHARS || "8000") || 8000));
 const COMPACT_KV_CACHE_PRESERVE = !/^(0|false|no)$/i.test(process.env.CODEX_COMPACT_KV_CACHE_PRESERVE || "1");
 const COMPACT_MODE = String(process.env.CODEX_COMPACT_MODE || "hybrid").toLowerCase();
 const FORWARD_TOOL_PROGRESS = !/^(0|false|no)$/i.test(process.env.CODEX_FORWARD_TOOL_PROGRESS || "1");
 const PROGRESS_MAX_CHARS = Math.max(120, Number(process.env.CODEX_PROGRESS_MAX_CHARS || "1200") || 1200);
 const REASONING_BUDGET_LOW = Math.max(0, Number(process.env.CODEX_REASONING_BUDGET_LOW || "1024") || 1024);
-const REASONING_BUDGET_MEDIUM = Math.max(0, Number(process.env.CODEX_REASONING_BUDGET_MEDIUM || "4096") || 4096);
-const REASONING_BUDGET_XHIGH = Math.max(0, Number(process.env.CODEX_REASONING_BUDGET_XHIGH || "6144") || 6144);
+const REASONING_BUDGET_MEDIUM = Math.max(0, Number(process.env.CODEX_REASONING_BUDGET_MEDIUM || "2048") || 2048);
+const REASONING_BUDGET_XHIGH = Math.max(0, Number(process.env.CODEX_REASONING_BUDGET_XHIGH || "4096") || 4096);
 const FORCE_SERIAL_TOOL_CALLS = !/^(0|false|no)$/i.test(process.env.CODEX_FORCE_SERIAL_TOOL_CALLS || "1");
 const CACHE_PROMPT = !/^(0|false|no)$/i.test(process.env.CODEX_CACHE_PROMPT || "1");
 const LLAMA_SLOT = Number.isInteger(Number(process.env.CODEX_LLAMA_SLOT)) ? Number(process.env.CODEX_LLAMA_SLOT) : 0;
@@ -73,6 +71,7 @@ const CODEX_ADVERTISED_EFFECTIVE_CTX = Math.max(4096, Number(process.env.CODEX_A
 
 const MODEL_CONTEXT_STATE = {
   modelKey: "",
+  reasoningLevels: [],
   nCtx: 0,
   charsPerToken: 2.8,
   sampleCount: 0,
@@ -172,6 +171,8 @@ async function refreshUpstreamProps(force = false) {
       if (props && typeof props === "object") {
         nCtx = Number(props.default_generation_settings?.n_ctx || props.n_ctx || 0) || 0;
         modelKey = String(props.model_path || props.model_alias || "");
+        const levels = props.chat_template_caps?.reasoning_effort_levels;
+        MODEL_CONTEXT_STATE.reasoningLevels = Array.isArray(levels) ? levels : [];
       }
       if (!nCtx) {
         const models = await fetchUpstreamJson("/v1/models", 1200);
@@ -743,10 +744,9 @@ function applyCompactionPolicy(body, limit = COMPACT_MAX_OUTPUT_TOKENS, continui
 
   const preserveKv = Boolean(options.preserveKvCache ?? (COMPACT_KV_CACHE_PRESERVE && !SELFTEST_MODE));
 
+  clearReasoningEffort(body);
   if (usesTemplateThinking()) {
-    body.reasoning = body.reasoning && typeof body.reasoning === "object" ? body.reasoning : {};
-    body.reasoning.effort = COMPACT_REASONING_EFFORT;
-    body.thinking_budget_tokens = COMPACT_REASONING_BUDGET;
+    body.thinking_budget_tokens = 0;
     body.chat_template_kwargs = body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
       ? body.chat_template_kwargs
       : {};
@@ -2997,6 +2997,17 @@ function usesTemplateThinking() {
   return THINKING_MODE !== "generic" && THINKING_MODE !== "off";
 }
 
+function clearReasoningEffort(body) {
+  delete body.reasoning_effort;
+  if (body.chat_template_kwargs && typeof body.chat_template_kwargs === "object") {
+    delete body.chat_template_kwargs.reasoning_effort;
+  }
+  if (body.reasoning && typeof body.reasoning === "object") {
+    delete body.reasoning.effort;
+    if (!Object.keys(body.reasoning).length) delete body.reasoning;
+  }
+}
+
 function reasoningBudgetForEffort(effort) {
   if (effort === "low") return REASONING_BUDGET_LOW;
   if (effort === "medium") return REASONING_BUDGET_MEDIUM;
@@ -3006,10 +3017,20 @@ function reasoningBudgetForEffort(effort) {
 
 function normalizeReasoningEffort(body) {
   if (!usesTemplateThinking()) {
+    clearReasoningEffort(body);
     delete body.reasoning;
     delete body.thinking_budget_tokens;
+    if (body.chat_template_kwargs && !Object.keys(body.chat_template_kwargs).length) delete body.chat_template_kwargs;
     diag("REASONING disabled profile=generic");
     return { raw: null, effective: "none", mapped: false, budget: 0 };
+  }
+  const disabledEffort = [body.reasoning?.effort, body.reasoning_effort, body.chat_template_kwargs?.reasoning_effort]
+    .find(effort => typeof effort === "string" && /^(off|none)$/i.test(effort.trim()));
+  if (disabledEffort || body.chat_template_kwargs?.enable_thinking === false) {
+    clearReasoningEffort(body);
+    body.chat_template_kwargs.enable_thinking = false;
+    body.thinking_budget_tokens = 0;
+    return { raw: disabledEffort ?? null, effective: "none", mapped: false, budget: 0 };
   }
   const reasoning = body && typeof body === "object" ? body.reasoning : null;
   if (!reasoning || typeof reasoning !== "object") {
@@ -3038,11 +3059,16 @@ function normalizeReasoningEffort(body) {
   }
 
   const budget = reasoningBudgetForEffort(effective);
+  const levels = MODEL_CONTEXT_STATE.reasoningLevels;
+  const upstreamEffort = effective === "medium" && !levels.includes("medium") && levels.includes("high")
+    ? "high"
+    : effective;
   if (!QWEN38_REASONING_LEVELS.has(effective) || budget == null) {
     diag(`REASONING WARNING unsupported effort=${raw}; forwarding effort unchanged without forced budget`);
   } else {
+    reasoning.effort = upstreamEffort;
     body.thinking_budget_tokens = budget;
-    diag(`REASONING request raw=${raw} effective=${effective}${mapped ? " mapped=1" : ""} budget=${budget}`);
+    diag(`REASONING request raw=${raw} effective=${effective}${upstreamEffort !== effective ? ` upstream=${upstreamEffort}` : ""}${mapped ? " mapped=1" : ""} budget=${budget}`);
   }
 
   return { raw, effective, mapped, budget };
@@ -3412,8 +3438,11 @@ function safeProgressMessageIds(obj) {
 
 function looksLikeProgressOnly(text) {
   const t = String(text || "").trim();
+  return !looksLikeTaskCompletion(t) && hasProgressWording(t);
+}
+
+function hasProgressWording(t) {
   if (!t || t.length > 600) return false;
-  if (looksLikeTaskCompletion(t)) return false;
   if (/\?\s*$/.test(t) || /^(?:#{1,6}\s*)?(?:\*\*)?(?:блокер|blocker|вопрос|question|нужно\s+уточнение|clarification\s+needed)(?:\*\*)?\s*:/im.test(t)) {
     return false;
   }
@@ -3441,7 +3470,7 @@ function looksLikeTaskCompletion(text) {
     return true;
   }
   // If the message is a comprehensive report (>300 chars, multiple bullet points or sentences) and NOT starting with progress words
-  if (t.length > 300 && (t.includes("- ") || t.includes("1.") || t.includes("\n\n")) && !looksLikeProgressOnly(t)) {
+  if (t.length > 300 && (t.includes("- ") || t.includes("1.") || t.includes("\n\n")) && !hasProgressWording(t)) {
     return true;
   }
   return false;
@@ -4612,7 +4641,7 @@ function createServer() {
     const chunks = [];
     req.on("data", c => chunks.push(c));
 
-    req.on("end", () => {
+    req.on("end", async () => {
       let outbound = Buffer.concat(chunks);
       let maps = toolMaps();
 
@@ -4650,6 +4679,10 @@ function createServer() {
           const hasCheckpointSummary = Array.isArray(parsed.input) && parsed.input.some(isCompactionSummaryItem);
           const memory = memoryInstructionForRequest(parsed, hasCheckpointSummary);
           requestMeta.memoryTask = memory.meta;
+          if (usesTemplateThinking() && typeof parsed.reasoning?.effort === "string" &&
+              parsed.reasoning.effort.toLowerCase() === "medium" && !requestMeta.isCompaction) {
+            await refreshUpstreamProps();
+          }
           const prepared = prepareRequest(parsed);
           requestMeta.prepared = prepared;
           requestMeta.allowAutoContinue = isResponses && !requestMeta.isCompaction &&
@@ -4709,7 +4742,7 @@ function createServer() {
             }
             const preserveKv = COMPACT_KV_CACHE_PRESERVE && !SELFTEST_MODE;
             applyCompactionPolicy(prepared.body, COMPACT_MAX_OUTPUT_TOKENS, requestMeta.compactionContinuity, { preserveKvCache: preserveKv });
-            diag(`COMPACTION policy mode=${COMPACT_MODE} max_output_tokens=${COMPACT_MAX_OUTPUT_TOKENS} reasoning=${COMPACT_REASONING_EFFORT} thinking_budget=${COMPACT_REASONING_BUDGET} kv_cache_preserve=${preserveKv ? 1 : 0}`);
+            diag(`COMPACTION policy mode=${COMPACT_MODE} max_output_tokens=${COMPACT_MAX_OUTPUT_TOKENS} thinking=off kv_cache_preserve=${preserveKv ? 1 : 0}`);
           } else if (prepared.postCompactPruning?.foundSummary) {
             const checkpoint = checkpointForRequest(prepared.body, requestMeta.cacheKey, parsed.model);
             if (checkpoint && restoreCheckpointNextAction(prepared.body, checkpoint)) {
@@ -5767,6 +5800,14 @@ function selftest() {
         throw new Error(`reasoning budget failed for ${effort}: got ${prepared.body.thinking_budget_tokens}`);
       }
     }
+    for (const middleLevel of ["medium", "high"]) {
+      MODEL_CONTEXT_STATE.reasoningLevels = ["low", middleLevel, "xhigh"];
+      const { body } = prepareRequest({ model: "llm", input: "probe", reasoning: { effort: "medium" } });
+      if (body.reasoning.effort !== middleLevel || body.thinking_budget_tokens !== REASONING_BUDGET_MEDIUM) {
+        throw new Error(`medium reasoning did not match upstream level ${middleLevel}`);
+      }
+    }
+    MODEL_CONTEXT_STATE.reasoningLevels = [];
     const missingEffort = prepareRequest({ model: "llm", input: "probe" });
     if (missingEffort.body.thinking_budget_tokens !== REASONING_BUDGET_XHIGH) {
       throw new Error("missing-effort xhigh fallback budget failed");
@@ -5806,6 +5847,21 @@ function selftest() {
   }
   if (!usesTemplateThinking() && explicitThinking.body.chat_template_kwargs !== undefined) {
     throw new Error("generic profile retained explicit thinking kwargs");
+  }
+  if (usesTemplateThinking()) {
+    const disabled = prepareRequest({
+      model: "llm",
+      input: "probe",
+      reasoning: { effort: "off" },
+      reasoning_effort: "low",
+      chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high" }
+    }).body;
+    if (disabled.chat_template_kwargs?.enable_thinking !== false ||
+        disabled.thinking_budget_tokens !== 0 ||
+        disabled.reasoning?.effort !== undefined || disabled.reasoning_effort !== undefined ||
+        disabled.chat_template_kwargs.reasoning_effort !== undefined) {
+      throw new Error("off reasoning request carried conflicting thinking settings");
+    }
   }
 
   const outputProbe = prepareRequest({ model: "llm", input: "probe", max_output_tokens: 999999 });
@@ -6539,9 +6595,11 @@ ${concreteNextAction}`;
     throw new Error("post-compaction continuation rule failed");
   }
 
-  if ((usesTemplateThinking() &&
-       (compactCapped.body.reasoning?.effort !== COMPACT_REASONING_EFFORT ||
-        compactCapped.body.thinking_budget_tokens !== COMPACT_REASONING_BUDGET ||
+  if (compactCapped.body.reasoning?.effort !== undefined ||
+      compactCapped.body.reasoning_effort !== undefined ||
+      compactCapped.body.chat_template_kwargs?.reasoning_effort !== undefined ||
+      (usesTemplateThinking() &&
+       (compactCapped.body.thinking_budget_tokens !== 0 ||
         compactCapped.body.chat_template_kwargs?.enable_thinking !== false ||
         compactCapped.body.chat_template_kwargs?.preserve_thinking !== false)) ||
       (!usesTemplateThinking() &&
@@ -6560,6 +6618,10 @@ ${concreteNextAction}`;
       looksLikeProgressOnly("Всё готово, изменения применены и тесты пройдены.") ||
       looksLikeProgressOnly("Проверил файлы. Какой именно режим нужно оставить?")) {
     throw new Error("progress-only terminal detector failed");
+  }
+  const structuredReply = "Состояние задачи:\n- " + "Запомнил условия проверки карты. ".repeat(11);
+  if (!looksLikeTaskCompletion(structuredReply) || looksLikeProgressOnly(structuredReply)) {
+    throw new Error("structured final reply was not classified correctly");
   }
   const midTurnBody = { input: [{ role: "user", content: "Примени патчи из stash и проверь сборку" }], tools: [{ type: "function", name: "exec_command" }] };
   const midTurnMsg = "Дерево чисто (только мои 4 файла). Причина отказа — скорее всего CRLF vs LF. Пробую применить patch-файлы с `-3` и `--ignore-cr-at-eol` по одному, изолируя конфликты.";
