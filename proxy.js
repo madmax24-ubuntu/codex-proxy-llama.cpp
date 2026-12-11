@@ -1448,25 +1448,15 @@ function extractApplyPatchFromShellArgs(args) {
   return extractApplyPatchFromShellCommand(shellCommandText(args));
 }
 
-function bridgeVisionToolOutputs(body) {
+function bridgeVisionToolOutputs(body, isCompaction) {
   if (!body || !Array.isArray(body.input)) return;
   const newInput = [];
-
-  let latestImageIndex = -1;
-  for (let i = body.input.length - 1; i >= 0; i--) {
-    const item = body.input[i];
-    if (item && (item.type === "function_call_output" || item.type === "custom_tool_call_output")) {
-      if (Array.isArray(item.output)) {
-        for (const b of item.output) {
-          if (b && typeof b === "object" && (b.type === "input_image" || b.type === "image_url" || b.image_url)) {
-            latestImageIndex = i;
-            break;
-          }
-        }
-      }
-      if (latestImageIndex !== -1) break;
-    }
-  }
+  const latestImageIndex = isCompaction
+    ? body.input.findLastIndex(item =>
+        (item?.type === "function_call_output" || item?.type === "custom_tool_call_output") &&
+        Array.isArray(item.output) &&
+        item.output.some(block => block?.type === "input_image" || block?.type === "image_url" || block?.image_url))
+    : -1;
 
   for (let i = 0; i < body.input.length; i++) {
     const item = body.input[i];
@@ -1484,7 +1474,7 @@ function bridgeVisionToolOutputs(body) {
             if (b.type === "input_image" || b.type === "image_url" || b.image_url) {
               const url = typeof b.image_url === "string" ? b.image_url : (b.image_url?.url || "");
               if (url) {
-                if (i === latestImageIndex) {
+                if (!isCompaction || i === latestImageIndex) {
                   imageBlocks.push({ type: "input_image", image_url: url });
                 } else {
                   textParts.push("[Previous screenshot image already inspected in history]");
@@ -3185,7 +3175,7 @@ function prepareRequest(original) {
   }
   if (preCompactionHistory.removed) diag(`POST_COMPACT history_pruned removed_items=${preCompactionHistory.removed}`);
   const postCompactPruning = prunePostCompactionUserHistory(body);
-  bridgeVisionToolOutputs(body);
+  bridgeVisionToolOutputs(body, isCompaction);
   const postCompactToolPruning = isCompaction
     ? prunePostCompactionToolOutputs(body)
     : { truncated: 0, beforeChars: 0, afterChars: 0, deferred: true };
@@ -6770,6 +6760,21 @@ ${concreteNextAction}`;
     const visionUserImg = visionPrepared.body.input.find(x => x.role === "user" && Array.isArray(x.content) && x.content.some(c => c.type === "input_image"));
     if (!visionUserImg || JSON.stringify(visionFco.output).includes("A".repeat(100))) {
       throw new Error("vision bridge or base64 extraction failed");
+    }
+    const secondScreenshot = [
+      { type: "function_call", call_id: "c2", name: "take_screenshot", arguments: "{}" },
+      { type: "function_call_output", call_id: "c2", output: [{ type: "input_image", image_url: "data:image/png;base64,BBBB" }] }
+    ];
+    const secondVisionReq = { ...visionTestReq, input: [...visionTestReq.input, ...secondScreenshot] };
+    const nextVision = prepareRequest(secondVisionReq).body.input;
+    if (JSON.stringify(nextVision.slice(0, visionPrepared.body.input.length)) !== JSON.stringify(visionPrepared.body.input) ||
+        nextVision.at(-1)?.content?.at(-1)?.image_url !== "data:image/png;base64,BBBB") {
+      throw new Error("appended screenshot changed the prior vision prefix");
+    }
+    const compactVision = clone(secondVisionReq);
+    bridgeVisionToolOutputs(compactVision, true);
+    if (compactVision.input.filter(item => item.content?.some?.(part => part.type === "input_image")).length !== 1) {
+      throw new Error("vision compaction retained old tool screenshots");
     }
 
     const testRawB64 = "iVBORw0KGgoAAA" + "X".repeat(5000) + "ErkJggg==";
