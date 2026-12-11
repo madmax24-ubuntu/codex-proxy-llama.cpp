@@ -35,7 +35,7 @@ const { createSkillCatalog, findSkillHint } = require("./local_skill_catalog");
 const { ProjectJournal, projectKey } = require("./project_journal");
 const getLocalSkillCatalog = createSkillCatalog(process.env.CODEX_HOME || __dirname);
 
-const VERSION = "1.0.5";
+const VERSION = "1.1.0";
 const SELFTEST_MODE = process.argv.includes("--selftest");
 
 const HOST = process.env.CODEX_PROXY_HOST || "127.0.0.1";
