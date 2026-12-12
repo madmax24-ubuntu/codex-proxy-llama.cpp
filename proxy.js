@@ -3078,9 +3078,30 @@ function userPausedTask(body) {
   return /^(?:стоп|остановись|останови\s+работу|поставь\s+на\s+паузу|pause|stop)(?:[.!]|\s+пожалуйста[.!]?)?$/iu.test(text);
 }
 
-function ensureResumeContinuationDirective(body) {
+function resumesInterruptedTurn(input) {
+  if (!Array.isArray(input)) return false;
+  for (let index = input.length - 1; index >= 0; index--) {
+    const item = input[index];
+    if (!isUserMessageItem(item) && item?.role !== "developer" && item?.role !== "system") return false;
+    const text = messageContentText(item.content).trim();
+    if (/^<turn_aborted>\s+The user interrupted the previous turn on purpose\.[\s\S]*<\/turn_aborted>$/i.test(text)) return true;
+    if (text && isUserMessageItem(item) && !isUserControlEnvelope(text)) return false;
+  }
+  return false;
+}
+
+function ensureResumeContinuationDirective(body, buttonResume = false) {
   if (!body || !Array.isArray(body.input) || !body.input.length) return false;
   if (isCompactionRequest(body) || body.tool_choice === "none" || userPausedTask(body)) return false;
+
+  if (buttonResume) {
+    body.input.push({
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: "Работа возобновлена кнопкой Codex без нового сообщения. Отметка о прерывании относится к предыдущему ходу. " + RESUME_CONTINUATION_DIRECTIVE }]
+    });
+    return true;
+  }
 
   const lastIndex = body.input.length - 1;
   const lastItem = body.input[lastIndex];
@@ -3183,7 +3204,8 @@ function prepareRequest(original) {
   rewriteTools(body, maps);
   appendCapabilityGuidance(body);
   if (routeApiExistenceQuestion(body)) diag("EVIDENCE documentation call selected for API-existence question");
-  const resumeContinuation = ensureResumeContinuationDirective(body);
+  const buttonResume = !isCompaction && resumesInterruptedTurn(original.input);
+  const resumeContinuation = ensureResumeContinuationDirective(body, buttonResume);
   if (resumeContinuation) diag("RESUME_CONTINUATION injected directive (tail)");
   // Autonomy protocol is maintained cleanly in instructions without polluting input history turns.
 
@@ -3236,7 +3258,7 @@ function prepareRequest(original) {
   }
 
   const originalTail = original.input?.at?.(-1);
-  const silentResumeStart = resumeContinuation && (isUserMessageItem(originalTail) || originalTail?.role === "assistant");
+  const silentResumeStart = resumeContinuation && (buttonResume || isUserMessageItem(originalTail) || originalTail?.role === "assistant");
   return { body, maps, instructionNormalization, reasoningNormalization, preCompactionHistory, postCompactPruning, postCompactToolPruning, historyRepairs, repeatGuard, resumeContinuation, silentResumeStart };
 }
 
@@ -3537,6 +3559,7 @@ function needsScopedContinuation(text, body, resumed = false) {
   if (!source) return true;
   if (/^(?:#{1,6}\s*)?(?:\*\*)?(?:блокер|blocker|нужно\s+уточнение|clarification\s+needed)(?:\*\*)?\s*:\s*\S/im.test(source) &&
       /(?:permission denied|access denied|unauthorized|credentials|connection refused|unavailable|нет\s+доступа|нет\s+уч[её]тн|отказано\s+в\s+доступе|недоступен|недоступна|без\s+(?:точного\s+)?(?:пути|доступа|выбора|разрешения)|не\s+указан[а-я]*\s+(?:путь|репозиторий|среда)|which\s+(?:file|workspace|environment))/iu.test(source)) return false;
+  if (resumed && /^(?:остановлюсь|останавливаюсь|я\s+остановился|я\s+остановилась)\s+(?:по\s+(?:вашему|твоему)\s+прерыванию|поскольку\s+вы\s+прервали)/iu.test(source)) return true;
   if (looksLikeProgressOnly(source) || looksLikeInterruptedOrWaitingForInput(source)) return true;
   const pending = resumed ? resumePendingSteps(source) : [];
   if (!hasExplicitRemainingWork(source) && !pending.length) return false;
@@ -6648,6 +6671,22 @@ ${concreteNextAction}`;
   const assistantTailPrepared = prepareRequest(assistantTailReq);
   if (assistantTailPrepared.body.input.length !== 3 || !messageContentText(assistantTailPrepared.body.input[2].content).includes("Продолжай работу над задачей")) {
     throw new Error("assistant tail resume injection failed");
+  }
+  const interruptedInput = [
+    { role: "user", content: "Проверь проект и запусти тесты." },
+    { role: "assistant", content: "Проверка проекта начата." },
+    { role: "user", content: "<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>" },
+    { role: "user", content: "<environment_context>\n</environment_context>" }
+  ];
+  const resumedFromButton = prepareRequest({ model: "llm", input: interruptedInput });
+  if (!resumedFromButton.silentResumeStart ||
+      !messageContentText(resumedFromButton.body.input.at(-1)?.content).includes("возобновлена кнопкой") ||
+      !needsScopedContinuation("Останавливаюсь по вашему прерыванию. Кратко, где я сейчас.", resumedFromButton.body, true)) {
+    throw new Error("Codex button resume did not continue the interrupted task");
+  }
+  for (const text of ["Стоп.", "Ответь только на новый вопрос."]) {
+    const separateTurn = prepareRequest({ model: "llm", input: [...interruptedInput, { role: "user", content: text }] });
+    if (separateTurn.resumeContinuation) throw new Error("button resume ignored a newer user message");
   }
 
   const repeatedInput = [{ role: "user", content: "Create the image" }];
