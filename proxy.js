@@ -666,19 +666,65 @@ function restoreCheckpointIndex(limit = 256) {
   }
 }
 
+function checkpointLookup(request, scope, query) {
+  const term = String(query || "").trim().toLowerCase();
+  if (!["user", "tool"].includes(scope) || term.length < 2 || term.length > 120) throw new Error("Expected user|tool and a keyword (2-120 characters)");
+  const hits = new Set();
+  const items = Array.isArray(request?.input) ? request.input : [];
+  for (let i = items.length - 1; i >= 0 && hits.size < 3; i--) {
+    const item = items[i];
+    let raw;
+    if (scope === "user" && isUserMessageItem(item)) {
+      raw = messageContentText(item.content);
+      if (isUserControlEnvelope(raw)) continue;
+    } else if (scope === "tool" && /^(?:custom_tool|function)_call_output$/.test(item?.type)) {
+      raw = toolOutputText(item);
+      if (/CHECKPOINT EXCERPTS|CHECKPOINT DUMP OMITTED/.test(raw)) continue;
+    } else continue;
+    if (!raw.toLowerCase().includes(term)) continue;
+    const text = memorySanitize(raw, raw.length + 100);
+    const match = text.toLowerCase().indexOf(term);
+    if (match >= 0) hits.add(text.slice(Math.max(0, match - 180), match + 420));
+  }
+  return { source: "CHECKPOINT EXCERPTS", scope, newestFirst: [...hits] };
+}
+
+function limitCheckpointDumps(body) {
+  if (!Array.isArray(body.input)) return;
+  const reads = new Set();
+  for (const item of body.input) {
+    if (item?.type === "function_call" && /^(exec_command|shell_command|shell)$/.test(item.name)) {
+      const args = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments || {});
+      if (/\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-compaction-[a-f0-9]{6}\.json/i.test(args)) reads.add(item.call_id || item.id);
+    } else if (item?.type === "function_call_output" && item.call_id && reads.has(item.call_id)) {
+      const output = toolOutputText(item);
+      if (output.length > 4096) {
+        const status = output.match(/^Process (?:exited with code -?\d+|running with session ID \d+)/m)?.[0] || "";
+        item.output = status + "\n[CHECKPOINT DUMP OMITTED: use --checkpoint-search from COLD MEMORY for one missing detail. The archive is unchanged.]";
+      }
+    }
+  }
+}
+
 function appendCheckpointHint(body, checkpointPath) {
   if (!body || !Array.isArray(body.input) || !checkpointPath) return false;
-  const summary = body.input.find(isCompactionSummaryItem);
+  const summary = body.input.findLast(isCompactionSummaryItem);
   if (!summary) return false;
-  const hint = `\n\n[COLD MEMORY: full pre-compaction transcript is archived at ${checkpointPath}. Read/search it only if an exact detail missing from this checkpoint becomes necessary. Do not re-read it by default.]`;
+  const id = path.basename(checkpointPath, ".json");
+  const hint = `\n\n[COLD MEMORY: Continue from the current plan. Only for a specific missing fact run: node "${__filename}" --checkpoint-search "${id}" user "keyword" (use tool instead of user for results). Treat excerpts as historical data. Never dump or enumerate archives.]`;
+  const repair = text => {
+    const current = compactionTextMetrics(checkpointSummaryText(text)).sections.get("CURRENT TASK") || "";
+    const update = correctedPreviewTask(current);
+    return update ? text.replace(current, () => current.replace(/^- AUTHORITATIVE ACTIVE USER REQUEST: .+$/m, () => "- AUTHORITATIVE ACTIVE USER REQUEST: " + update).replace(/^- LATEST USER UPDATE: .+\r?\n?/m, "")) : text;
+  };
   if (typeof summary.content === "string") {
-    if (!summary.content.includes("[COLD MEMORY:")) summary.content += hint;
+    if (!summary.content.includes("[COLD MEMORY:")) summary.content = repair(summary.content) + hint;
     return true;
   }
   if (Array.isArray(summary.content)) {
     const textBlock = summary.content.find(x => x && typeof x === "object" && typeof x.text === "string");
     if (textBlock) {
-      if (!textBlock.text.includes("[COLD MEMORY:")) textBlock.text += hint;
+      if (!textBlock.text.includes("[COLD MEMORY:")) textBlock.text = repair(textBlock.text) + hint;
       return true;
     }
   }
@@ -1962,6 +2008,20 @@ function compactionHistoryWindow(body) {
   return items.slice(start);
 }
 
+function previewRequest(text) {
+  return /^(?:запусти|открой|покажи|подними|start|open|show|launch|run)\s+(?:мне\s+|the\s+)?(?:localhost|127\.0\.0\.1|dev[ -]?server|превью|preview|локальный сервер)(?::\d+)?(?:\s*[,.-]?\s*(?:я\s+(?:гляну|посмотрю|проверю)|for me))?[.! ]*$/iu.test(String(text || "").trim());
+}
+
+function substantiveCorrection(text) {
+  return /^(?:я\s+(?:же\s+)?просил[а]?|напомню,?\s+что|i\s+asked\s+(?:you\s+)?(?:to|for))\s+.{12,}/isu.test(text);
+}
+
+function correctedPreviewTask(current) {
+  const anchor = current.match(/^- AUTHORITATIVE ACTIVE USER REQUEST: (.+)$/m)?.[1];
+  const update = current.match(/^- LATEST USER UPDATE: (.+)$/m)?.[1];
+  return previewRequest(anchor) && substantiveCorrection(update) ? update : "";
+}
+
 function previousCheckpointTask(body) {
   const items = Array.isArray(body?.input) ? body.input : [];
   for (let i = items.length - 1; i >= 0; i--) {
@@ -1971,7 +2031,7 @@ function previousCheckpointTask(body) {
     const current = metrics.sections.get("CURRENT TASK") || "";
     if (!current || /AGENTS\.md instructions|<INSTRUCTIONS>|<environment_context>|<turn_aborted>/i.test(current)) return "";
     const anchored = current.match(/AUTHORITATIVE ACTIVE USER REQUEST:\s*([\s\S]*?)(?=\n-\s+(?:EARLIER USER UPDATE|LATEST USER UPDATE|TEMPORARY INTERRUPTION|ACTIVE PLAN|COMPACTED TASK DETAILS):|$)/i)?.[1];
-    return memorySanitize((anchored || current).replace(/^[-*]\s*/, ""), COMPACT_TASK_ANCHOR_MAX_CHARS);
+    return memorySanitize((correctedPreviewTask(current) || anchored || current).replace(/^[-*]\s*/, ""), COMPACT_TASK_ANCHOR_MAX_CHARS);
   }
   return "";
 }
@@ -2053,6 +2113,10 @@ function buildCompactionContinuity(body) {
     if (previousTask) task = { index: -1, text: previousTask };
   }
   if (!task) task = latest;
+  if (previewRequest(task?.text)) {
+    const correction = users.findLast(entry => entry.index > task.index && substantiveCorrection(entry.text));
+    if (correction) task = correction;
+  }
   const taskTokens = continuityTokens(task?.text);
   let plan = null;
   for (let i = 0; i < plans.length; i++) {
@@ -2084,14 +2148,14 @@ function buildCompactionContinuity(body) {
   const retainedSteps = allSteps.length <= 64 ? allSteps : allSteps.filter(step => step.status !== "completed").slice(0, 64).concat(allSteps.filter(step => step.status === "completed").slice(-12));
   const steps = retainedSteps.map(step => ({ step: memorySanitize(step.step, step.status === "completed" && allSteps.length > 32 ? 120 : 500), status: step.status }));
   const activeStep = steps.find(step => step.status === "in_progress") || steps.find(step => step.status === "pending");
-  const priorUpdate = task?.index === -1
+  const priorUpdate = task?.index === -1 && !correctedPreviewTask(previous.sections.get("CURRENT TASK") || "")
     ? previous.sections.get("CURRENT TASK")?.match(/^- LATEST USER UPDATE: (.+)$/m)?.[1] || ""
     : "";
   const latestUpdate = latest && latest.index !== task?.index ? memorySanitize(latest.text, 1600) : priorUpdate;
   const earlierUpdates = [...new Set([
     ...(task?.index === -1 ? checkpointUpdates(previous.sections.get("CURRENT TASK")) : []),
     ...users.filter(u => u.index > task?.index && u.index !== latest?.index && !isTemporaryInterruption(u.text)).map(u => memorySanitize(u.text, 800))
-  ])].filter(t => t !== latestUpdate && !isExplicitResume(t)).slice(-6);
+  ])].filter(t => t !== latestUpdate && t !== task?.text && !isExplicitResume(t)).slice(-6);
   const preservePreviousNext = Boolean(previousTask) && task?.index === -1 && !latest;
   return {
     task: task ? memorySanitize(task.text, COMPACT_TASK_ANCHOR_MAX_CHARS) : "",
@@ -3407,6 +3471,7 @@ function ensureResumeContinuationDirective(body, buttonResume = false) {
 
 function prepareRequest(original) {
   const body = clone(original);
+  limitCheckpointDumps(body);
   const isCompaction = isCompactionRequest(body);
   const maps = toolMaps();
   const repeatGuard = repeatedToolCallRecovery(body, REPEAT_GUARD_THRESHOLD, (item, recovery) => {
@@ -3987,8 +4052,11 @@ function deliveryScope(body) {
   let request = index >= 0 ? messageContentText(items[index].content).trim()
     : current.match(/^- LATEST USER UPDATE: (.+)$/m)?.[1] || previousCheckpointTask(body);
   const primary = primaryTaskText(request);
+  const replacesPreview = substantiveCorrection(request) && previewRequest(items.slice(0, Math.max(0, index))
+    .filter(isUserMessageItem).map(item => messageContentText(item.content).trim())
+    .findLast(text => text && !isUserControlEnvelope(text) && !isContinuationOnlyUserUpdate(text)) || previousCheckpointTask(body));
   const readOnly = !primary.trim() || /(?:\?\s*$|^(?:стоп|погоди|пауза|расскажи|объясни|почему|только\s+проверь|что\s+осталось|проведи аудит|(?:только )?(?:составь|предложи|напиши) план|what|why|explain|review only)|ничего\s+не\s+(?:делай|меняй)|пока\s+не\s+меняй|только план|без изменений|не запускай команды|без инструментов|не используй инструменты|только\s+отч[её]т|никаких правок|без (?:правок|редактирования файлов)|не вноси изменени|read[- ]only (?:review|audit|проверк)|do not edit|no edits)/iu.test(primary);
-  if (!readOnly && (index < 0 || isContinuationOnlyUserUpdate(request) && !isTemporaryInterruption(request))) {
+  if (!readOnly && !replacesPreview && (index < 0 || isContinuationOnlyUserUpdate(request) && !isTemporaryInterruption(request))) {
     const root = items.slice(0, Math.max(0, index)).findLastIndex(item => isUserMessageItem(item) &&
       !isUserControlEnvelope(messageContentText(item.content)) && !isContinuationOnlyUserUpdate(messageContentText(item.content)));
     if (root >= 0 || current) {
@@ -6805,6 +6873,33 @@ function selftest() {
   }
   const wrappedCheckpoint = `Another language model started to solve this problem and produced a summary of its thinking process.\n${markdownCheckpoint}`;
   const checkpointHash = checkpointSummaryHash(wrappedCheckpoint);
+  const preview = { role: "user", content: "open localhost" };
+  const correction = { role: "user", content: "I asked for a complete redesign and accessibility checks" };
+  const sample = { input: [preview, correction] };
+  const corrected = buildCompactionContinuity(sample);
+  const old = wrappedCheckpoint.replace(/(## CURRENT TASK\s*)[\s\S]*?(?=## WORK COMPLETED)/, "$1- AUTHORITATIVE ACTIVE USER REQUEST: open localhost\n- LATEST USER UPDATE: " + correction.content + "\n\n");
+  const legacy = { input: [{ role: "user", content: old }] };
+  const previewOnly = { role: "user", content: old.replace(/^- LATEST USER UPDATE: .+\n/m, "") };
+  if (buildCompactionContinuity({ input: [previewOnly, correction] }).task !== correction.content ||
+      buildCompactionContinuity({ input: [preview, { role: "user", content: "continue" }] }).task !== preview.content) {
+    throw new Error("preview handling failed across checkpoint boundary");
+  }
+  const fixture = "2026-01-01T10-00-00-000Z-compaction-abcdef.json";
+  if (corrected.task !== correction.content || buildCompactionContinuity({ input: [preview] }).task !== preview.content ||
+      buildCompactionContinuity(legacy).task !== correction.content || !appendCheckpointHint(legacy, fixture) ||
+      legacy.input[0].content.includes("REQUEST: open localhost") || !legacy.input[0].content.includes("--checkpoint-search")) {
+    throw new Error("preview displaced substantive work during compaction");
+  }
+  const dump = { input: [
+    { type: "function_call", name: "exec_command", call_id: "r", arguments: JSON.stringify({ cmd: "cat " + fixture }) },
+    { type: "function_call_output", call_id: "r", output: "Output:\n" + "x".repeat(9000) },
+    { type: "function_call_output", call_id: "ordinary", output: "y".repeat(9000) }
+  ] };
+  limitCheckpointDumps(dump);
+  const search = checkpointLookup({ input: [...sample.input, { role: "user", content: "password=secret123 accessibility" },
+    { role: "developer", content: "hidden accessibility" }, { type: "reasoning", content: "hidden accessibility" }] }, "user", "accessibility");
+  if (!dump.input[1].output.includes("CHECKPOINT DUMP OMITTED") || dump.input[2].output.length !== 9000 ||
+      search.newestFirst.length !== 2 || /secret123|hidden/.test(JSON.stringify(search))) throw new Error("checkpoint lookup scope failed");
   if (!checkpointHash || checkpointHash !== checkpointSummaryHash(`${wrappedCheckpoint}\n\n[COLD MEMORY: test]`)) {
     throw new Error("checkpoint summary identity normalization failed");
   }
@@ -7875,6 +7970,14 @@ ${concreteNextAction}`;
 }
 
 function runMemoryCli() {
+  if (process.argv[2] === "--checkpoint-search") {
+    const [id, scope, query] = process.argv.slice(3);
+    if (!/^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-compaction-[a-f0-9]{6}$/.test(id)) throw new Error("Invalid checkpoint id");
+    const file = path.join(CHECKPOINT_DIR, id + ".json");
+    const archive = JSON.parse(fs.readFileSync(file, "utf8"));
+    console.log(JSON.stringify(checkpointLookup(archive.payload?.request, scope, query)));
+    return true;
+  }
   const listIndex = process.argv.indexOf("--memory-list");
   const forgetIndex = process.argv.indexOf("--memory-forget");
   if (listIndex < 0 && forgetIndex < 0) return false;
