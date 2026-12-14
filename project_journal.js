@@ -43,12 +43,9 @@ class ProjectJournal {
     const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     try {
       const existing = this.read(key);
-      const previous = existing.find(item => item.id === record.id);
-      const merged = { ...previous, ...record };
-      merged.files = [...new Set([...(record.files || []), ...(previous?.files || [])])].slice(0, 14);
-      merged.failures = [...new Set([...(record.failures || []), ...(previous?.failures || [])])].slice(0, 6);
-      merged.evidence = [...new Set([...(record.evidence || []), ...(previous?.evidence || [])])].slice(0, 8);
-      const records = [merged, ...existing.filter(item => item.id !== record.id)].slice(0, MAX_RECORDS);
+      if (!record.evidence?.includes("CHECKED_TESTS=PASS")) return false;
+      const { id, task, work, evidence, files } = record;
+      const records = [{ id, task, work, evidence, files }, ...existing.filter(item => item.id !== id)].slice(0, MAX_RECORDS);
       fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
       fs.writeFileSync(temporary, JSON.stringify({ version: 1, records }), { encoding: "utf8", mode: 0o600 });
       fs.renameSync(temporary, file);
@@ -64,19 +61,14 @@ class ProjectJournal {
     const pin = digest(`${key}\n${anchor}`);
     if (this.pinned.has(pin)) return this.pinned.get(pin);
     const query = new Set(tokens(task));
-    const found = this.read(key).map(record => ({
+    const found = this.read(key).filter(record => record.evidence?.includes("CHECKED_TESTS=PASS")).map(record => ({
       record,
       relevance: tokens(`${record.task} ${(record.files || []).join(" ")}`).filter(word => query.has(word)).length
     })).filter(entry => entry.relevance > 0).sort((a, b) => b.relevance - a.relevance).slice(0, 2);
     const block = found.map(({ record }) => [
       `Prior task: ${record.task}`,
       record.work && `Recorded progress: ${record.work}`,
-      record.architecture && `Architecture notes: ${record.architecture}`,
-      record.decisions && `Prior decisions: ${record.decisions}`,
-      record.issues && `Open issues at that time: ${record.issues}`,
-      record.next && `Prior next step: ${record.next}`,
-      record.files?.length && `Files: ${record.files.slice(0, 4).join(", ")}`,
-      record.failures?.length && `Failed attempts: ${record.failures.slice(0, 2).join("; ")}`
+      record.files?.length && `Files: ${record.files.slice(0, 4).join(", ")}`
     ].filter(Boolean).join("\n")).join("\n\n").slice(0, 2400);
     this.pinned.set(pin, block);
     if (this.pinned.size > 256) this.pinned.delete(this.pinned.keys().next().value);

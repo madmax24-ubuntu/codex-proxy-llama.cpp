@@ -48,6 +48,8 @@ The proxy cannot add tool-calling ability to a model that does not have it. Mode
 
 ## Tested Codex & Model compatibility
 
+The refreshed v1.1.0 recovers a usable checkpoint if compaction reaches its output limit, retries malformed XML tool calls through the structured interface, and collects test results from running shell sessions. It adapts reasoning levels to the model's advertised choices. Project memory records completed work backed by successful checks. Remote skill lookup is opt-in via `CODEX_REMOTE_SKILL_LOOKUP=1`.
+
 - **Tested Windows setup:** Codex core `0.177.1` with portable IDE extension `openai.chatgpt-26.825.51511`. Compatibility with other Codex versions is not guaranteed. Windows MXC is configured in Codex itself.
 
 The installer accepts `--subagents` for one native Codex subagent at a time (Low reasoning, no nesting), `--user-input` for clarification cards in Default mode, and `--windows-mxc` for Workspace permissions with MXC on compatible Windows builds. These options configure Codex and require an installed core that supports them. With one llama.cpp slot, delegation adds a second opinion and shares the same generation capacity.

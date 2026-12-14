@@ -383,6 +383,7 @@ def backup(path: Path) -> Path:
 
 def write_install(settings: Settings, force: bool, dry_run: bool) -> list[Path]:
     source_proxy = Path(__file__).resolve().with_name("proxy.js")
+    proxy_modules = ("local_skill_catalog.js", "project_journal.js", "skill_registry.js")
     source_mcp_supervisor = Path(__file__).resolve().with_name("mcp_supervisor.js")
     source_watchdog = Path(__file__).resolve().with_name("proxy_watchdog.ps1")
     if not source_proxy.exists():
@@ -395,6 +396,7 @@ def write_install(settings: Settings, force: bool, dry_run: bool) -> list[Path]:
         settings.codex_home / "config.toml": render_config(settings),
         settings.codex_home / "model_catalog.json": render_catalog(settings),
         settings.codex_home / "proxy.js": source_proxy.read_bytes(),
+        **{settings.codex_home / name: source_proxy.with_name(name).read_bytes() for name in proxy_modules},
         settings.codex_home / "mcp_supervisor.js": source_mcp_supervisor.read_bytes(),
         settings.codex_home / "proxy_watchdog.ps1": source_watchdog.read_bytes(),
         settings.codex_home / "env.cmd": render_env_cmd(settings),

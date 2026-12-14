@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from argparse import Namespace
@@ -49,8 +50,15 @@ class InstallerTests(unittest.TestCase):
             root = Path(temp) / "codex-home"
             settings = self.settings(root)
             files = install.write_install(settings, False, False)
-            self.assertEqual(len(files), 10)
+            self.assertEqual(len(files), 13)
             self.assertTrue((root / "proxy.js").exists())
+            for name in ("local_skill_catalog.js", "project_journal.js", "skill_registry.js"):
+                self.assertTrue((root / name).is_file())
+            completed = subprocess.run(
+                ["node", str(root / "proxy.js"), "--selftest"],
+                cwd=root, capture_output=True, timeout=30, check=True,
+            )
+            self.assertIn(b"SELFTEST PASS", completed.stdout)
             self.assertTrue((root / "mcp_supervisor.js").exists())
             self.assertTrue((root / "proxy_watchdog.ps1").exists())
             start_cmd = (root / "start-proxy.cmd").read_text(encoding="utf-8")

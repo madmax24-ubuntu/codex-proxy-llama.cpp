@@ -37,13 +37,26 @@ function createSkillCatalog(home) {
   };
 }
 
-function findSkillHint(catalog, task) {
+function findSkillHint(catalog, task, suggested = "") {
   const mentioned = task.match(/(?:^|\s)\$([a-z0-9][a-z0-9_-]*)(?=\s|[.,;!?]|$)/i)?.[1];
-  const name = mentioned || (
+  const name = mentioned || suggested || (
     /\bplaywright\b/i.test(task) && /(?:\b(?:test|spec|fixture)\w*\b|тест|проверк)/iu.test(task)
       ? "playwright-best-practices" : ""
   );
   return name ? catalog.split("\n").find(line => line.toLowerCase().startsWith(`${name.toLowerCase()}:`)) || "" : "";
 }
 
-module.exports = { createSkillCatalog, findSkillHint };
+function readSkillHint(hint) {
+  const location = hint.lastIndexOf(' — "');
+  if (location < 0) return null;
+  try {
+    const file = JSON.parse(hint.slice(location + 3));
+    if (path.basename(file) !== "SKILL.md" || fs.statSync(file).size > 12 * 1024) return null;
+    const content = fs.readFileSync(file, "utf8").replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n/, "").trim();
+    return content ? { name: hint.slice(0, hint.indexOf(":")), content } : null;
+  } catch {
+    return null;
+  }
+}
+
+module.exports = { createSkillCatalog, findSkillHint, readSkillHint };

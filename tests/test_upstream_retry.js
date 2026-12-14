@@ -65,6 +65,11 @@ async function main() {
   let stalledAttempts = 0;
   let mode = "recover";
   const upstream = http.createServer((req, res) => {
+    if (req.url === "/props") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"default_generation_settings":{"n_ctx":120064}}');
+      return;
+    }
     if (req.url === "/health") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end('{"status":"ok"}');
