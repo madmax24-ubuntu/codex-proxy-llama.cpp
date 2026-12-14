@@ -3412,6 +3412,7 @@ function prepareRequest(original) {
   const repeatGuard = repeatedToolCallRecovery(body, REPEAT_GUARD_THRESHOLD, (item, recovery) => {
     injectRepeatDirective({ input: [item] }, repeatRecoveryDirective(recovery));
   });
+  if (!isCompaction && Array.isArray(body.input)) commandWaitState(body, true);
 
   // Qwen3.8's official template is a thinking template. Preserve reasoning
   // across tool turns and keep function calling serial for llama.cpp/Qwen
@@ -3779,14 +3780,15 @@ function hasExplicitRemainingWork(text) {
     /(?:^|\n)\s*[-*]\s*\[ \]\s+\S/m.test(t);
 }
 
-function pendingCommandWait(text, body) {
-  if (!Array.isArray(body?.input) || userPausedTask(body) || body.tool_choice === "none") return null;
-  const calls = new Map(), pending = new Set();
+function commandWaitState(body, guide = false) {
+  const calls = new Map(), pending = new Set(), sessions = new Map();
   let latestPoll = null, userRequestedBackground = false;
   for (const item of body.input) {
     if (isUserMessageItem(item) && !isUserControlEnvelope(messageContentText(item.content))) {
       latestPoll = null;
       pending.clear();
+      calls.clear();
+      sessions.clear();
       userRequestedBackground = /(?:не\s+жди|оставь.{0,60}в\s+фоне|do not wait|leave.{0,60}running in the background)/iu.test(messageContentText(item.content));
     } else if (item?.type === "function_call" && /^(?:exec_command|write_stdin)$/.test(item.name)) {
       calls.set(item.call_id || item.id, item);
@@ -3794,17 +3796,45 @@ function pendingCommandWait(text, body) {
       latestPoll = null;
       const call = calls.get(item.call_id);
       if (!call) continue;
-      const header = toolOutputText(item).slice(0, 500).split(/^Output:.*$/m, 1)[0];
+      const raw = toolOutputText(item);
+      const header = raw.slice(0, 500).split(/^Output:.*$/m, 1)[0];
       const active = /^Process running with session ID (\d+)\s*$/m.exec(header);
-      if (call.name === "write_stdin") {
-        try { pending.delete(String(JSON.parse(call.arguments).session_id)); } catch {}
+      const poll = call.name === "write_stdin";
+      let args;
+      try { args = typeof call.arguments === "string" ? JSON.parse(call.arguments) : call.arguments; } catch {}
+      if (poll) {
+        const previous = String(args?.session_id);
+        pending.delete(previous);
+        if (previous !== active?.[1]) sessions.delete(previous);
       }
-      if (active) {
-        pending.add(active[1]);
-        if (call.name === "write_stdin") latestPoll = active[1];
+      if (!active) continue;
+      const id = active[1];
+      const state = (poll && sessions.get(id)) || { quiet: 0, service: false, ready: false };
+      sessions.set(id, state);
+      const output = raw.slice(header.length).replace(/^Output:[ \t]*\r?\n?/, "").replace(/\x1b\[[\d;]*m/g, "").trim();
+      if (!poll) state.service = /\b(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:dev|serve|watch)(?:[:\-][\w-]+)*|vite(?:\.cmd)?|next\s+dev|nodemon|http\.server)(?=\s|$)/i.test(args?.cmd || "") && !/\b(?:build|test)\b|&&|;|\|/.test(args?.cmd || "");
+      if (state.service && /(?:\blocal\s*:\s*https?:\/\/|\blistening\s+(?:on|at)\b|\bready in \d|готов[^\n]{0,30}https?:\/\/)/i.test(output)) state.ready = true;
+      state.quiet = poll && !args?.chars && !output ? state.quiet + 1 : 0;
+      if (state.ready || state.quiet >= REPEAT_GUARD_THRESHOLD) {
+        if (guide && !userRequestedBackground && !args?.chars) {
+          const hint = state.ready
+            ? "Dev server reported ready. Leave it running. Do not poll for exit. Verify the endpoint or browser and proceed with the task."
+            : "Repeated empty polls. Check process activity, logs or endpoint with a different tool before waiting again. Continue independent work. Silence alone does not mean success or failure.";
+          injectRepeatDirective({ input: [item] }, "REPEAT RECOVERY GUARD session " + id + ": " + hint);
+        }
+        continue;
       }
+      if (args?.chars) continue;
+      pending.add(id);
+      if (poll) latestPoll = id;
     }
   }
+  return { latestPoll, pending, userRequestedBackground };
+}
+
+function pendingCommandWait(text, body) {
+  if (!Array.isArray(body?.input) || userPausedTask(body) || body.tool_choice === "none") return null;
+  const { latestPoll, pending, userRequestedBackground } = commandWaitState(body);
   if (userRequestedBackground || (!latestPoll && !/(?:жду|ожидаю\s+(?:завершения|окончания|результата)|waiting\s+(?:for|until)|(?:wait|waits)\s+(?:for|until))/iu.test(text))) return null;
   const named = /(?:session(?:\s+id)?|сесси[яию])\s*[:#]?\s*(\d+)/iu.exec(text);
   if (named) return pending.has(named[1]) ? named[1] : null;
@@ -6033,6 +6063,23 @@ function selftest() {
   }
   const waitMaps = toolMaps();
   waitMaps.functionByName.set("write_stdin", { name: "write_stdin" });
+  const server = clone(runningCommand);
+  server.input[0].arguments = '{"cmd":"npm run dev:tools"}';
+  server.input[1].output += "\nVITE ready in 620 ms\nLocal: http://localhost:5199/";
+  const silent = clone(runningCommand);
+  const addPoll = (input, i, output = "") => input.push(
+    { ...finishedCommand.input[2], call_id: "wait-" + i },
+    { ...finishedCommand.input[3], call_id: "wait-" + i, output: "Process running with session ID 4005\r\nOriginal token count: 0\r\nOutput:\r\n" + output }
+  );
+  addPoll(server.input, 0);
+  for (let i = 0; i < REPEAT_GUARD_THRESHOLD; i++) addPoll(silent.input, i);
+  if (pendingCommandWait(commandWait, server) || pendingCommandWait(commandWait, silent) ||
+      !JSON.stringify(prepareRequest(server).body.input).includes("Dev server reported ready") ||
+      !JSON.stringify(prepareRequest(silent).body.input).includes("Repeated empty polls")) {
+    throw new Error("ready server or quiet poll loop was not redirected");
+  }
+  addPoll(silent.input, "progress", "Compiling 52%");
+  if (pendingCommandWait(commandWait, silent) !== "4005") throw new Error("build progress did not resume waiting");
   const waitGuard = new SseTranslator(waitMaps, { allowAutoContinue: true, continuationDepth: 2, prepared: { body: runningCommand } });
   waitGuard.text = "Идёт линковка release (тихая фаза). Жду дальше:";
   const waitEvents = waitGuard.translate("data: " + JSON.stringify({ type: "response.completed", response: { output: [] } }));
