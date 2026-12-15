@@ -1,8 +1,8 @@
 {
-  "name": "codex-proxy-llama-cpp",
+  "name": "codex-local-agent",
   "version": "1.1.0",
   "private": true,
-  "description": "Codex Responses compatibility proxy for llama.cpp",
+  "description": "Coding agent harness for Codex CLI and IDE with local models via llama.cpp, project memory, MCP tools and context recovery.",
   "license": "MIT",
   "scripts": {
     "start": "node proxy.js",

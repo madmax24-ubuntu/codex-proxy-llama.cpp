@@ -1,14 +1,16 @@
-# codex-proxy-llama.cpp
+# Codex Local Agent
 
-[![CI](https://github.com/madmax24-ubuntu/codex-proxy-llama.cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/madmax24-ubuntu/codex-proxy-llama.cpp/actions/workflows/ci.yml)
+[![CI](https://github.com/madmax24-ubuntu/codex-local-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/madmax24-ubuntu/codex-local-agent/actions/workflows/ci.yml)
 
-A dependency-free compatibility proxy that connects OpenAI Codex CLI and the Codex IDE extension to a local or remote [llama.cpp](https://github.com/ggml-org/llama.cpp) server through the Responses API.
+Run a local coding agent in Codex CLI or the Codex IDE extension with [llama.cpp](https://github.com/ggml-org/llama.cpp). Codex Local Agent helps your model follow a plan, use MCP tools, edit files with native diffs, and pick up long tasks after context compaction.
 
 [Русская документация](docs/README.ru.md)
 
-## Why this exists
+## How it works
 
-Codex expects more than basic OpenAI-compatible chat completions. Agentic sessions use Responses streaming, namespaced MCP tools, freeform tools such as native `apply_patch`, replayable tool history, compaction, reasoning events, and strict SSE framing. This proxy translates those Codex-specific shapes while keeping llama.cpp's native `/v1/responses` transport end to end.
+The harness runs between Codex and your local or remote llama.cpp server. Its Node.js proxy translates Responses API events and tool calls. Codex handles tool execution, approvals, and the user interface. Your model makes the decisions.
+
+For example, ask the agent to fix a regression. The harness can suggest reproducing the failure, preserve the current plan and test evidence in a checkpoint, and prompt the model to rerun the failing case. Enable `--subagents` for an independent review or `--user-input` for clarification cards.
 
 ## Features
 
@@ -18,15 +20,15 @@ The proxy recognizes common English and Russian requests, including follow-ups a
 
 Use the installer option `--user-input` to enable native questions in Default mode on compatible Codex clients. For existing configurations, set `default_mode_request_user_input = true` under `[features]`. When the client offers the question tool, the proxy can prioritize it for explicit requests to ask first and for unresolved choices, such as a redesign with no chosen style. Once the client returns an answer, the proxy stops forcing that question. Recognition is heuristic and the client and model must support tool calls.
 
-- **Zero KV-Cache Recomputation (Invariant Prompt Prefix):** Dynamic episodic memory (`[EPISODIC KNOWLEDGE]`) and repeat loop recovery directives (`[REPEAT RECOVERY GUARD]`) are strictly injected into the **tail** (user message or tool outputs). The `instructions` prefix remains 100% byte-for-byte invariant across multi-turn sessions, ensuring instant prompt cache hits in llama.cpp without re-evaluating 50k–100k+ tokens.
-- **Autonomous Skills Discovery & Execution ([skills.sh](https://skills.sh/) + Local Cache):** Built-in skill management (`skills_sh.py`) integrating the open agent skills ecosystem. Features autonomous pre-flight detection: the model automatically identifies when a task introduces a specialized framework or architecture (e.g. Supabase, Docker, Playwright, Next.js), downloads official vetted skill archives directly via GitHub codeload zip (bypassing git proxy and auth issues), and applies the instructions in `SKILL.md` immediately in the current turn. Zero overkill: routine programming tasks bypass discovery, and active MCP servers (such as runtime devtools) are strictly prioritized over downloading redundant skills.
-- **Host Environment & Windows Utility Discovery:** Prompts and agent protocols instruct the model to discover native host tools (`where.exe`, `Get-Command`) before writing ad-hoc scripts. Automatically detects and leverages Windows tools like PuTTY (`plink.exe`, `putty.exe`) and OpenSSH (`ssh.exe`) for remote VPS and server operations.
-- **Repeat Recovery Loop Guard (`REPEAT RECOVERY GUARD`):** Detects consecutive identical tool invocations and injects targeted recovery directives directly into the latest `function_call_output` in the tail. The model adapts its approach on the fly without failing the session or busting the cache.
-- **Deterministic Tool Schemas & Robust MCP:** Tool definitions are sorted deterministically (`localeCompare`) to prevent cache thrashing. Robust regex fallback guarantees fault-tolerant `mcp__<server>__<tool>` namespace demangling.
-- **Multimodal Vision Bridging (`input_image`):** Automatically extracts visual image payloads (e.g. from `take_screenshot` or MCP vision tools) out of tool outputs, strips raw inline base64 text to prevent context blowouts (~660k tokens -> ~500 visual tokens), and attaches them as native multimodal user messages accepted by llama.cpp.
-- **Bidirectional Inlined Base64 Folding & Rehydration:** Automatically collapses massive inlined binary assets (data URIs and raw base64 >= 512 chars) in tool outputs into syntax-safe anchor stubs with SHA-256 digests and head/tail preservation, preventing tokenizer context blowouts. Seamlessly rehydrates the original binary bytes if the model references the anchor in `apply_patch` diffs or tool arguments, ensuring diffs apply cleanly to files on disk.
-- **Russian Progress Updates Mandate & Real-Time Translation:** Enforces strict Russian language progress updates before tool calls via autonomy directives, and transparently translates English technical status messages on the fly in the SSE stream, preventing erratic language switching in the Codex UI.
-- **In-Stream Friendly Error Delivery (SSE 200 vs 502):** Replaces raw HTTP 502 responses on upstream exhaustion with an informative assistant message in the SSE stream. Prevents the Codex IDE extension from displaying misleading hardcoded OpenAI cloud warnings ("We're currently experiencing high demand...") when running fully local models.
+### Long tasks and tool use
+
+- **Context and memory.** Checkpoints carry the active request, constraints, progress, and next step. Project memory retrieves relevant records from earlier sessions.
+- **Recovery.** When tool calls fail repeatedly, the harness prompts the model to change its approach. It also handles interrupted streams and incomplete checkpoints.
+- **Skills and local utilities.** The harness helps the model discover installed skills and tools. Remote skill lookup is opt-in.
+- **Prompt caching.** The proxy keeps tool schemas in a stable order and attaches guidance near the relevant turn. Cache reuse depends on the server, available memory, and shared prompt prefix.
+- **Images.** The vision bridge handles image inputs and folds large inline payloads in tool history according to the configured limits.
+
+### Codex compatibility
 - Codex namespace tools flattened for llama.cpp and restored in responses.
 - Native Codex `apply_patch` bridged through a strict function schema and translated back to a freeform tool call, preserving the IDE diff view.
 - Function/custom tool history replay across turns.
@@ -60,7 +62,7 @@ The refreshed v1.1.0 recovers a usable checkpoint if compaction reaches its outp
 
 The installer accepts `--subagents` for one native Codex subagent at a time (Low reasoning, no nesting), `--user-input` for clarification cards in Default mode, and `--windows-mxc` for Workspace permissions with MXC on compatible Windows builds. These options configure Codex and require an installed core that supports them. With one llama.cpp slot, delegation adds a second opinion and shares the same generation capacity.
 - **Tested Model:** Extensively verified in multi-step agentic production sessions on **Qwen 3.8-27B** (27.3B parameters, `Q3_K - Large` quantization, 120,064 token context window in llama.cpp).
-- **Stability & Performance:** Stable 1.0 release verified with 100% prompt cache hit rate during continuous iterative development, file editing, and MCP execution.
+- **Performance.** Measure prompt reuse and latency on your own model, server build, and workload.
 
 
 ## Quick start
@@ -74,8 +76,8 @@ llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8080 --ctx-size 3276
 Clone and run the installer:
 
 ```bash
-git clone https://github.com/madmax24-ubuntu/codex-proxy-llama.cpp.git
-cd codex-proxy-llama.cpp
+git clone https://github.com/madmax24-ubuntu/codex-local-agent.git
+cd codex-local-agent
 python install.py
 ```
 

@@ -30,7 +30,7 @@ def fail(message: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate a codex-proxy-llama.cpp installation")
+    parser = argparse.ArgumentParser(description="Validate a Codex Local Agent installation")
     parser.add_argument("--codex-home", default=os.environ.get("CODEX_HOME", str(Path.home() / ".codex-llama")))
     parser.add_argument("--require-proxy", action="store_true")
     args = parser.parse_args()

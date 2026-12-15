@@ -477,7 +477,7 @@ def build_settings(args: argparse.Namespace) -> Settings:
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Install the Codex compatibility proxy for a llama.cpp server")
+    result = argparse.ArgumentParser(description="Install Codex Local Agent for a llama.cpp server")
     result.add_argument("--upstream", help="llama.cpp origin, for example http://127.0.0.1:8080")
     result.add_argument("--model", help="model id returned by /v1/models")
     result.add_argument("--display-name")
