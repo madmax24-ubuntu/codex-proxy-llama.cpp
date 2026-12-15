@@ -178,7 +178,13 @@ def render_config(settings: Settings) -> str:
     if settings.subagents:
         instructions += "\nUse at most one subagent for a bounded independent review when requested or when a second opinion materially helps. Give it success criteria, verify its findings, and close it. Do not have both agents edit the same files."
     if settings.user_input:
-        instructions += "\nAsk a focused question via request_user_input when a consequential choice depends on the user. Continue directly when available evidence resolves the choice."
+        instructions += (
+            "\nUse the available native question tool (message_user__request_user_input or request_user_input) "
+            "when the user asks to decide first or when a consequential choice depends on their preferences. "
+            "Check available evidence first unless asked to clarify before starting. Offer concrete options, "
+            "wait for the answer, then resume the task with the original constraints. Ask in chat if the tool "
+            "is unavailable. Respect delegated choices and avoid repeating answered questions."
+        )
     lines = [
         f"# {MARKER} = {toml_string(VERSION)}",
         f"model = {toml_string(settings.model)}",

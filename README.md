@@ -12,6 +12,12 @@ Codex expects more than basic OpenAI-compatible chat completions. Agentic sessio
 
 ## Features
 
+### Task guidance and questions
+
+The proxy recognizes common English and Russian requests, including follow-ups and some typos. It keeps the original text and appends short task-specific guidance when appropriate. The rules run locally without a second model call. Hints are reused within the session while cached. Set `CODEX_PROMPT_HINTS=0` before starting the proxy to disable them.
+
+Use the installer option `--user-input` to enable native questions in Default mode on compatible Codex clients. For existing configurations, set `default_mode_request_user_input = true` under `[features]`. When the client offers the question tool, the proxy can prioritize it for explicit requests to ask first and for unresolved choices, such as a redesign with no chosen style. Once the client returns an answer, the proxy stops forcing that question. Recognition is heuristic and the client and model must support tool calls.
+
 - **Zero KV-Cache Recomputation (Invariant Prompt Prefix):** Dynamic episodic memory (`[EPISODIC KNOWLEDGE]`) and repeat loop recovery directives (`[REPEAT RECOVERY GUARD]`) are strictly injected into the **tail** (user message or tool outputs). The `instructions` prefix remains 100% byte-for-byte invariant across multi-turn sessions, ensuring instant prompt cache hits in llama.cpp without re-evaluating 50k–100k+ tokens.
 - **Autonomous Skills Discovery & Execution ([skills.sh](https://skills.sh/) + Local Cache):** Built-in skill management (`skills_sh.py`) integrating the open agent skills ecosystem. Features autonomous pre-flight detection: the model automatically identifies when a task introduces a specialized framework or architecture (e.g. Supabase, Docker, Playwright, Next.js), downloads official vetted skill archives directly via GitHub codeload zip (bypassing git proxy and auth issues), and applies the instructions in `SKILL.md` immediately in the current turn. Zero overkill: routine programming tasks bypass discovery, and active MCP servers (such as runtime devtools) are strictly prioritized over downloading redundant skills.
 - **Host Environment & Windows Utility Discovery:** Prompts and agent protocols instruct the model to discover native host tools (`where.exe`, `Get-Command`) before writing ad-hoc scripts. Automatically detects and leverages Windows tools like PuTTY (`plink.exe`, `putty.exe`) and OpenSSH (`ssh.exe`) for remote VPS and server operations.

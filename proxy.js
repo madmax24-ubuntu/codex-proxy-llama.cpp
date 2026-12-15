@@ -3536,6 +3536,7 @@ function prepareRequest(original) {
   if (routeApiExistenceQuestion(body)) diag("EVIDENCE documentation call selected for API-existence question");
   const buttonResume = !isCompaction && resumesInterruptedTurn(original.input);
   const resumeContinuation = ensureResumeContinuationDirective(body, buttonResume);
+  if (!isCompaction && !resumeContinuation) routeUserDecision(original, body);
   const planner = ["update_plan", "mcp__task_plan__update_plan"].find(name => maps.functionByName.has(name));
   if (!isCompaction && !resumeContinuation && planner &&
       (!body.tool_choice || body.tool_choice === "auto") && Array.isArray(original.input)) {
@@ -4249,6 +4250,127 @@ function incompleteOutcome(text) {
 function reusableMemory(item) {
   return Array.isArray(item?.evidence) && !incompleteOutcome(item.outcome) &&
     item.evidence.includes("CHECKED_TESTS=PASS");
+}
+
+const promptHints = new Map();
+
+function requestWording(source) {
+  const text = source.trim().replace(/^(?:# (?:Context|Active file|Files pasted by the user|Selection)[\s\S]*?\n)?#{1,2} My request(?: for Codex)?:/iu, "").trim();
+  return text.replace(/\s+/gu, " ").replace(/[’]/gu, "'").toLowerCase();
+}
+
+function routeUserDecision(original, body) {
+  if (!Array.isArray(original.input) || !Array.isArray(body.tools) || !Array.isArray(body.input) ||
+      original.tool_choice && original.tool_choice !== "auto" || userPausedTask(original)) return;
+  const tool = body.tools.find(t => t.name === "message_user__request_user_input" || t.name === "request_user_input");
+  if (!tool || /only available in plan mode/i.test(tool.description || "")) return;
+  const meta = original.client_metadata;
+  if (meta?.root_turn_id && meta.turn_id && meta.root_turn_id !== meta.turn_id) return;
+  const detail = meta?.["x-codex-turn-metadata"];
+  if (detail) {
+    try {
+      const event = typeof detail === "string" ? JSON.parse(detail) : detail;
+      if (event.agent_name && event.agent_name !== "/root" || event.thread_source && event.thread_source !== "user" ||
+          event.request_kind && event.request_kind !== "turn") return;
+    } catch { return; }
+  }
+  tool.description = "Ask the user in the interactive question panel. Use for explicit requests to ask, or a necessary choice only the user can make. Wait for the answer and honor it. Never ask again for an answered choice. " + (tool.description || "");
+  const tail = original.input.findLast(x => !["developer", "system"].includes(x?.role));
+  if (!isUserMessageItem(tail)) return;
+  const raw = messageContentText(tail.content);
+  if (!raw || raw.length > 32000 || isUserControlEnvelope(raw) || isExplicitResume(raw)) return;
+  const text = requestWording(raw);
+  if (/^(?:стоп|погоди|остановись|поясни|расскажи|ответь|повтори|что|зачем|можно ли|как|почему|объясни|переведи|why|tell me|repeat|wait|hold on|do you|should|is|cancel|summarize|translate|explain|what|how|stop|pause)(?=[\s:,.!?]|$)|^[<#/{]|[`«"]|~~~/iu.test(text)) return;
+  if (/(?:не (?:спрашивай|уточняй|задавай|проси)|не (?:нужно|надо|стоит) (?:спрашивать|уточнять)|без (?:вопросов|уточнений)|(?:реши|выбери|выбирай) сам|на тво[ейё] усмотрение|do not ask|don't ask|no questions|you decide|use your judg(?:e)?ment|choose yourself|feel free to choose|не спрашивая|сам решай|\b(?:if|whenever)\b|when needed|если |при необходимости|при желании|потом спроси|затем спроси|после этого спроси|then ask|ask me later|спроси позже)/iu.test(text)) return;
+  const explicit = /(?:^|[,!.:;] *|\b(?:please|first|before starting|before proceeding) |(?:сначала|сперва|вначале|обязательно|пожалуйста|но сначала|перед началом|перед сборкой) )(?:спроси(?: меня| у меня| какой| какую| что| как| про)?|задай (?:мне |один |уточняющий )*вопрос(?:ы)?|уточни у меня|согласуй со мной|ask me|ask (?:a |one )?(?:clarifying )?question|confirm with me)(?=\s|[,.:!?]|$)/iu.test(text);
+  const choice = /(?:на выбор|выбрать между|не (?:решил|выбрал|определился)|не знаю,? (?:какой|какую|что) выбрать|undecided|haven't (?:decided|chosen)|not sure which)/iu.test(text) &&
+    /(?: или | либо |\bor\b)/iu.test(text) && !/\?|сравни|посоветуй|порекомендуй|recommend|compare/iu.test(text);
+  const direction = /(?:перерисуй|переделай (?:весь )?(?:визуал|дизайн)|redesign|redraw)/iu.test(text) &&
+    /(?:стиль (?:не выбран|не определ[её]н)|нет (?:ни )?референсов|референсов нет|стиль не знаю|no (?:style|references?)|style is undecided)/iu.test(text) &&
+    !/(?:в стиле |in the style|pixel art|pixel-art|пиксельн|\?)/iu.test(text);
+  if (!explicit && !choice && !direction) return;
+  body.tool_choice = { type: "function", name: tool.name, function: { name: tool.name } };
+  diag("USER_DECISION selected " + tool.name);
+}
+
+const inspectionVerb = /^(?:(?:проведи |сделай )?(?:аудит|диагностику|анализ|ревью)|проверь|проверить|протестируй|посмотри|глянь|выясни|разберись|сверь|найди причину|оцени|проанализируй|изучи|сравни|поищи|check|inspect|test|review|audit|verify|diagnose|compare|investigate|analy[sz]e|debug|look into)(?=\s|[:,])/iu;
+const changeVerb = /^(?:почини|исправь|устрани|сделай|реализуй|напиши|добавь|создай|переделай|перерисуй|улучши|оптимизируй|ускорь|обнови|настрой|установи|подключи|интегрируй|внедри|разработай|сгенерируй|подготовь|собери|составь|перепиши|оформи|раздели|вынеси|упрости|замени|удали|перенеси|переименуй|реорганизуй|проведи рефакторинг|доработай|приведи|расширь|адаптируй|дополни|поменяй|отредактируй|построй|добавить|починить|исправить|сделать|обновить|ускорим|переделаем|упростить|удалить|нужн[аоы]?|надо|хочу|fix|create|build|implement|add|test|update|optimize|improve|redesign|configure|make|install|upgrade|integrate|repair|reduce|reorganize|reorganise|refactor|write|generate|replace|rename|move|prepare|design|develop|simplify|rewrite|set up|migrate|draft|extend|remove|adjust|change|increase|speed up|i need|i want)(?=\s|[:,])/iu;
+
+function likelyActionTypo(word) {
+  if (!word || word.length < 5 || word.length > 16) return false;
+  return ["почини","исправь","сделай","добавь","перерисуй","улучши","оптимизируй","настрой","создай","обнови","оптимизировать","реализуй","implement","configure","improve","optimize","create","install","update","refactor","generate","redesign"].some(verb => {
+    if (word[0] !== verb[0] || Math.abs(word.length - verb.length) > 1) return false;
+    let i = 0;
+    while (i < word.length && word[i] === verb[i]) i++;
+    if (word.length !== verb.length) return word.slice(i + Number(word.length > verb.length)) === verb.slice(i + Number(word.length < verb.length));
+    return word.slice(i + 1) === verb.slice(i + 1) || word[i] === verb[i + 1] && word[i + 1] === verb[i] && word.slice(i + 2) === verb.slice(i + 2);
+  });
+}
+
+function promptGuidance(source) {
+  const text = requestWording(source);
+  if (!text || /^(?:[</#~{>"«\[]|\w+:\\|https?:|как |почему |зачем |что |можно ли |стоит ли |объясни|расскажи|переведи|ответь|повтори|расшифруй|дословно|верни ровно|стоп|остановись|погоди|подожди|отмена|what |how |why |explain |translate |say |repeat |hold on|wait |cancel |just explain|сравни плюсы и минусы)/iu.test(text) ||
+      /(?:\?|~~~|<environment_context>|read.only|do not|don't|(?:^|[.!;,]\s*)(?:stop|pause)(?=[\s,.:!]|$)|(?:^|[\s,;:])(?:не(?!\s+(?:работа[ею]т|запускается|открывается|загружается|сохраняется|нагружал(?:а|о|и)?сь|приходят|приходит|обновляются|обновляется|поступают|поступает)(?=[\s,.!]|$))|нельзя|только|без|only|without|never|no)(?=[\s,.:!]|$))/iu.test(text) || text.includes(String.fromCharCode(96))) return "";
+  const lead = text.replace(/^(?:(?:пожалуйста|давай(?:-ка)?|можешь|вот бы нам|прошу|please|kindly|(?:could|can|would) you|let's)[,\s]+){1,3}/iu, "");
+  const work = lead.replace(/^(?:продолжай|продолжи|также|ещ[её]|и|плюс|заодно|continue|also|additionally)[\s,:]+(?:(?:и|ещ[её]|and|also)\s+)?/iu, "");
+  const addition = work !== lead || /^дополни\s/iu.test(lead);
+  if (addition && /^(?:пожалуйста|работу|задачу|выполнение|дальше|please|the task|work|from where you left off)[.! ]*$/iu.test(work)) return "";
+  const inspect = inspectionVerb.test(work);
+  const action = inspect || changeVerb.test(work) || likelyActionTypo(work.match(/^(\p{L}+)\s/u)?.[1]);
+  if (!action && !addition) return "";
+  const hints = [];
+  const ru = /[а-яё]/iu.test(text);
+  if (addition && (action || text.length > 18)) hints.push(ru ? "Сопоставь дополнение с текущей целью. Сохрани совместимые требования, при изменении приоритета следуй последнему сообщению." : "Apply the follow-up to the active task. Preserve compatible constraints and honor the latest changes.");
+  if (action) {
+    if (inspect) {
+      hints.push(ru ? "Ограничься диагностикой, если правки не запрошены. Подтверждай выводы результатами инструментов. Без доступа назови недостающие данные и следующий шаг. Не имитируй вызовы или их результаты." : "Diagnose first. Only edit when asked. Base findings on real evidence. If access is missing, identify what is needed and the next check. Never simulate calls or results.");
+      if (/перестал[аио]?\s+.*(?:приходить|поступать|обновляться)|не\s+(?:приходят|приходит|поступают|обновляются)/iu.test(text)) hints.push(ru ? "Установи время последнего успешного обновления. По меткам времени и ошибкам найди первое расхождение между источником, обработкой и отображением." : "Identify the last successful update. Trace timestamps and errors from the source through processing to display to locate the first discrepancy.");
+    }
+    else if (/фриз|тормоз|лагает|производительност|ускорь|оптимизируй|performance|stutter|latency|optimi[sz]e|speed up/iu.test(text)) hints.push(ru ? "Сравни показатели до и после по замерам на одном воспроизводимом наборе. Оцени скорость, затраты ресурсов и полноту результата по отдельности. Не заявляй о полном покрытии без эталона." : "Compare before and after on the same reproducible workload. Measure speed, resource cost and completeness separately. Only claim full coverage with a reference.");
+    else if (/почини|исправь|устрани|ошибк|сбой|баг|\bfix\b|\bbug\b/iu.test(text)) hints.push(ru ? "Установи причину на воспроизводимом примере. Для проверки исправления повтори исходный сценарий." : "Reproduce the failure, identify its cause and repeat the same scenario after the fix.");
+    if (/перерисуй|дизайн|интерфейс|в[её]рстк|визуал|красив|\b(?:ui|design|redesign|layout)\b/iu.test(text)) hints.push(ru ? "Изучи текущий вид. Если выбор стиля существенно меняет результат и ориентиров нет, уточни его. Проверь итог визуально." : "Inspect the current design. Clarify a consequential style choice if references are missing. Verify the result visually.");
+    if (/анимаци|звуки|озвучк|саундтрек|\b(?:audio|animations?)\b/iu.test(text)) hints.push(ru ? "Проверь доступные средства для каждого запрошенного типа ассетов и требования к их происхождению. Проверь подключение и воспроизведение в целевом приложении, включая синхронизацию." : "Check available tools and source requirements for each requested asset type. Verify integration, playback and synchronization in the target application.");
+    if (/установи|настрой|подключи|интегрируй|обнови|\b(?:api|sdk|mcp|configure|install|upgrade)\b/iu.test(text)) hints.push(ru ? "Сверь установленную версию и доступные инструменты. Спорные параметры уточни по документации этой версии. Проверь интеграцию в целевой среде." : "Check installed versions and available tools. Verify uncertain parameters against matching documentation and test the integration in its target environment.");
+    if (hints.length === Number(addition) || /(?:\n[-*\d]|\sи\s|\sand\s)/iu.test(text)) hints.push(ru ? "Выдели ожидаемый результат и ограничения каждого пункта. Перед завершением сверь их с фактическим результатом и укажи, что проверить не удалось." : "Identify the requested outcomes and constraints. Verify each against the actual result and report any checks that could not be run.");
+  }
+  if (!hints.length) return "";
+  const prefix = ru ? "[Подсказка к этому сообщению, только в рамках запроса и его ограничений]" : "[Task guidance within the scope and constraints of this message]";
+  return prefix + " " + hints.slice(0, 3).join(" ");
+}
+
+function stagePromptHints(original, prepared) {
+  const input = prepared.body.input;
+  const meta = original.client_metadata;
+  const thread = meta?.thread_id || original.prompt_cache_key || original.metadata?.thread_id;
+  if (process.env.CODEX_PROMPT_HINTS === "0" || !thread || !Array.isArray(input) || !Array.isArray(original.input)) return;
+  const metadata = meta?.["x-codex-turn-metadata"] || {};
+  const detail = typeof metadata === "string" ? JSON.parse(metadata) : metadata;
+  if (detail.agent_name && detail.agent_name !== "/root" || detail.thread_source && detail.thread_source !== "user" ||
+      detail.request_kind && detail.request_kind !== "turn" || meta?.root_turn_id && meta.turn_id && meta.root_turn_id !== meta.turn_id) return;
+  const tail = original.input.findLast(x => !["developer", "system"].includes(x?.role));
+  const fresh = !prepared.resumeContinuation && isUserMessageItem(tail) && !isUserControlEnvelope(messageContentText(tail.content));
+  const latest = fresh && input.findLast(isUserMessageItem);
+  const pending = [];
+  for (const item of input) {
+    if (!isUserMessageItem(item)) continue;
+    const raw = messageContentText(item.content);
+    if (!raw || raw.length > 32000 || isUserControlEnvelope(raw) || isExplicitResume(raw)) continue;
+    const key = crypto.createHash("sha256").update(JSON.stringify([thread, item.id || "", raw])).digest("hex");
+    if (item === latest && raw === messageContentText(tail.content) && !promptHints.has(key)) {
+      const hint = promptGuidance(raw);
+      if (promptHints.size >= 1024) promptHints.delete(promptHints.keys().next().value);
+      promptHints.set(key, hint);
+      if (hint) diag(`PROMPT_HINT new chars=${hint.length}`);
+    }
+    const hint = promptHints.get(key);
+    if (hint) pending.push([item, hint]);
+  }
+  return () => {
+    for (const [item, hint] of pending) {
+      if (Array.isArray(item.content)) item.content.push({ type: "input_text", text: "\n\n" + hint });
+      else if (typeof item.content === "string") item.content += "\n\n" + hint;
+    }
+  };
 }
 
 function injectProjectJournal(original, prepared) {
@@ -5345,10 +5467,15 @@ function createServer() {
           requestMeta.prepared = prepared;
           requestMeta.allowAutoContinue = isResponses && !requestMeta.isCompaction &&
             parsed.tool_choice !== "none" && !userPausedTask(parsed);
+          let appendHints;
+          try {
+            if (!requestMeta.isCompaction) appendHints = stagePromptHints(parsed, prepared);
+          } catch { diag("PROMPT_HINT skipped"); }
           injectProjectJournal(parsed, prepared.body);
           if (injectMemoryIntoInput(prepared.body, memory.block)) {
             diag(`MEMORY injected (tail) count=${memory.count} chars=${memory.block.length} project=${JSON.stringify(memory.meta.project)}`);
           }
+          appendHints?.();
           maps = prepared.maps;
 
           if (prepared.historyRepairs.length) {
@@ -6099,6 +6226,68 @@ function createServer() {
 }
 
 function selftest() {
+  if (process.env.CODEX_PROMPT_HINTS !== "0") {
+    const assert = require("node:assert/strict");
+    const user = text => ({ role: "user", content: [{ type: "input_text", text }] });
+    const simulate = (input, meta = {}, resumeContinuation = false) => {
+      const request = { input, client_metadata: { thread_id: "probe", ...meta } };
+      const body = clone(request);
+      stagePromptHints(request, { body, resumeContinuation })?.();
+      return body.input;
+    };
+    const task = user("Почини фриз");
+    const tool = { type: "function_call_output", output: "Сделай новый дизайн" };
+    const first = simulate([task]);
+    assert.deepEqual(first[0].content[0], task.content[0]);
+    assert.match(first[0].content[1].text, /замерам/);
+    assert.deepEqual(simulate([task]), first);
+    assert.deepEqual(simulate([task, tool]), [...first, tool]);
+    assert.deepEqual(simulate([task, tool], { thread_id: "other" }), [task, tool]);
+    assert.deepEqual(simulate([task], { turn_id: "child", root_turn_id: "parent" }), [task]);
+    assert.deepEqual(simulate([task], { thread_id: "resume" }, true), [task]);
+    const more = simulate([task, tool, user("Также добавь фильтр")]);
+    assert.deepEqual(more[0], first[0]);
+    assert.match(more[2].content[1].text, /дополнение/);
+    assert.match(promptGuidance("# Context\n## My request for Codex:\nПерерисуй интерфейс"), /визуально/);
+    assert.match(promptGuidance("Настрой MCP"), /документации/);
+    assert.match(promptGuidance("Review the latest patch"), /^\[Task guidance.*Diagnose/);
+    assert.match(promptGuidance("Optimize audio playback"), /Compare before and after/);
+    assert.equal(promptGuidance("Review without changes"), "");
+    assert.match(promptGuidance("Почини вход, он не работает"), /причину/);
+    assert.match(promptGuidance("Улучши производительность, чтобы сеть не нагружалась"), /эталона/);
+    assert.match(promptGuidance("Уулучши игру, звуки и анимации"), /воспроизведение/);
+    assert.match(promptGuidance("Проверь отчёт, перестали данные приходить"), /последнего успешного/);
+    assert.equal(promptGuidance("Проверь, но не меняй конфиг"), "");
+    for (const text of ["Продолжай", "Стоп", "Ничего не меняй, проверь логи", "Сделай только анализ", "Как исправить баг?", "Исправь баг? Пока не надо", "Ответь ровно OK", ""]) {
+      assert.deepEqual(simulate([user(text)]), [user(text)]);
+    }
+    promptHints.clear();
+  }
+  {
+    const assert = require("node:assert/strict");
+    const question = { type: "function", name: "request_user_input", parameters: { type: "object" } };
+    const tools = [{ type: "namespace", name: "message_user", tools: [question] }];
+    const ask = (content, extra = {}, after = []) => prepareRequest({
+      model: "llm", tools, input: [{ role: "user", content }, ...after], ...extra
+    }).body.tool_choice?.name;
+    const explicit = "Ask me which format to use first";
+    const native = "message_user__request_user_input";
+    assert.equal(ask(explicit), native);
+    assert.equal(ask("Перерисуй игру, стиль не выбран"), native);
+    assert.equal(ask("Build an exporter, undecided between CSV or PDF"), native);
+    assert.equal(ask(explicit, { tools: [question] }), question.name);
+    for (const extra of [{ tools: [] }, { tool_choice: "none" }, { client_metadata: { root_turn_id: "root", turn_id: "child" } },
+      { tools: [{ ...question, description: "This tool is only available in Plan mode." }] }]) {
+      assert.equal(ask(explicit, extra), undefined);
+    }
+    for (const text of ["Don't ask me, choose yourself", "Если нужно, спроси меня", "Translate: ask me about the date", "Продолжай"]) {
+      assert.notEqual(ask(text), native);
+    }
+    assert.notEqual(ask(explicit, {}, [
+      { type: "function_call", namespace: "message_user", name: "request_user_input", call_id: "q", arguments: "{}" },
+      { type: "function_call_output", call_id: "q", output: "CSV" }
+    ]), native);
+  }
   const completedClaim = "Импорт исправлен.\n- Коммит создан.\n- Тесты прошли.\nТесты не запускались ранее.";
   const completionInput = [
     { role: "user", content: "Исправь импорт." },

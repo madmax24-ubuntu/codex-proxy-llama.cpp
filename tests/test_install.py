@@ -90,6 +90,8 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("max_depth = 1", config)
         self.assertIn('default_subagent_reasoning_effort = "low"', config)
         self.assertIn("default_mode_request_user_input = true", config)
+        self.assertIn("message_user__request_user_input", config)
+        self.assertIn("wait for the answer", config)
         self.assertIn('default_permissions = ":workspace"', config)
         self.assertIn('sandbox = "mxc"', config)
 
