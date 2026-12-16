@@ -63,8 +63,10 @@ async function main() {
   let unfinishedAttempts = 0;
   let malformedAttempts = 0;
   let stalledAttempts = 0;
+  const visionInputs = [];
+  const probes = [];
   let mode = "recover";
-  const upstream = http.createServer((req, res) => {
+  const upstream = http.createServer(async (req, res) => {
     if (req.url === "/props") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end('{"default_generation_settings":{"n_ctx":120064}}');
@@ -72,7 +74,35 @@ async function main() {
     }
     if (req.url === "/health") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end('{"status":"ok"}');
+      res.end(JSON.stringify({ status: "ok", service: mode === "vision" ? "strata" : "test" }));
+      return;
+    }
+    if (mode === "vision" || mode === "fresh" || mode === "partial") {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      if (body.max_output_tokens === 1) {
+        probes.push(body);
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      visionInputs.push(JSON.stringify(body.input));
+      const send = event => res.write("data: " + JSON.stringify(event) + "\n\n");
+      send({ type: "response.created", response: { id: "resp_vision", status: "in_progress" } });
+      send({ type: "response.in_progress", response: { id: "resp_vision" } });
+      if (mode === "partial") {
+        send({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_once", call_id: "call_once", name: "test", arguments: "" } });
+      }
+      if (mode !== "vision" || visionInputs.length < 3) {
+        send({ type: "response.failed", response: { status: "failed", error: { code: "server_error", message: "the image position upload failed" } } });
+      } else {
+        const item = { id: "msg_ok", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Verification passed." }] };
+        send({ type: "response.output_text.delta", item_id: item.id, delta: item.content[0].text });
+        send({ type: "response.output_item.done", item });
+        send({ type: "response.completed", response: { id: "resp_vision", status: "completed", output: [item] } });
+      }
+      res.end();
       return;
     }
     req.resume();
@@ -228,9 +258,41 @@ async function main() {
     assert.match(fs.readFileSync(diagPath, "utf8"), /TURN_GUARD AUTO_CONTINUE depth=0 reason=malformed-tool-markup/);
     mode = "stalled";
     const stalled = await post(proxyPort, { model: "llm", input: "stall", stream: true, reasoning: { effort: "low" } });
-    assert.strictEqual(stalledAttempts, 1);
-    assert.doesNotMatch(stalled.text, /STALL_RECOVERED/);
+    assert.strictEqual(stalledAttempts, 2);
+    assert.match(stalled.text, /STALL_RECOVERED/);
+    assert.strictEqual((stalled.text.match(/"type":"response.created"/g) || []).length, 1);
     assert.match(fs.readFileSync(diagPath, "utf8"), /UPSTREAM_IDLE_TIMEOUT idle_ms=200/);
+    const frame = name => ({ type: "input_image", image_url: "data:image/png;base64," + name });
+    const input = [
+      { role: "user", content: [{ type: "input_text", text: "Inspect scene" }, frame("USERFRAME")] },
+      { type: "function_call", name: "view_image", call_id: "image_1", arguments: "{}" },
+      { type: "function_call_output", call_id: "image_1", output: [frame("TOOLFRAME")] },
+      { type: "function_call", name: "test", call_id: "check_1", arguments: "{}" },
+      { type: "function_call_output", call_id: "check_1", output: "KEEP_RESULT" }
+    ];
+    const vision = (key, items = input) => post(proxyPort, { model: "llm", prompt_cache_key: key, input: items, stream: true });
+    mode = "vision";
+    const recovered = await vision("one");
+    assert.deepStrictEqual(visionInputs.map(x => x.includes("TOOLFRAME")), [true, true, false]);
+    assert.ok(visionInputs.every(x => x.includes("USERFRAME") && x.includes("KEEP_RESULT")));
+    assert.strictEqual(probes.length, 1);
+    assert.strictEqual(probes[0].tools, undefined);
+    assert.doesNotMatch(JSON.stringify(probes[0]), /FRAME|KEEP_RESULT/);
+    assert.strictEqual((recovered.text.match(/"type":"response.created"/g) || []).length, 1);
+    assert.match(recovered.text, /response.completed/);
+    assert.doesNotMatch(recovered.text, /response.failed/);
+    await vision("one");
+    await vision("two");
+    assert.deepStrictEqual(visionInputs.slice(3).map(x => x.includes("TOOLFRAME")), [false, true]);
+    for (mode of ["fresh", "partial"]) {
+      visionInputs.length = 0;
+      const failed = await vision(mode, input.slice(0, 3));
+      assert.strictEqual(visionInputs.length, mode === "partial" ? 1 : 3);
+      assert.ok(visionInputs.every(x => x.includes("TOOLFRAME") && x.includes("USERFRAME")));
+      assert.match(failed.text, /response.failed/);
+      assert.doesNotMatch(failed.text, /response.completed/);
+      assert.strictEqual(probes.length, 1);
+    }
     process.stdout.write("UPSTREAM RETRY TEST PASS\n");
   } finally {
     child.kill();

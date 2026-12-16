@@ -1702,6 +1702,41 @@ function extractApplyPatchFromShellArgs(args) {
   return extractApplyPatchFromShellCommand(shellCommandText(args));
 }
 
+const toolFrameKeys = new WeakMap();
+const retiredToolFrames = new Set();
+async function probeVisionBackend(model, closed) {
+  try {
+    const health = await fetchUpstreamJson("/health", 1200);
+    if (health?.service !== "strata" || closed()) return;
+    const response = await fetch(new URL("/v1/responses", UPSTREAM), {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(6000),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, input: [{ role: "user", content: [{ type: "input_text", text: "OK" }] }],
+        stream: true, store: false, max_output_tokens: 1 })
+    });
+    const result = await response.text();
+    diag(`VISION_TEXT_PROBE status=${response.status} failed=${Number(!response.ok || result.includes("response.failed"))}`);
+  } catch {
+    diag("VISION_TEXT_PROBE unavailable");
+  }
+}
+
+function retireHistoricalFrames(body, pendingKeys = null) {
+  if (!Array.isArray(body?.input)) return 0;
+  const lastReply = body.input.findLastIndex(i => i?.role === "assistant" || ["function_call", "custom_tool_call"].includes(i?.type));
+  let count = 0;
+  for (let i = 0; i < lastReply; i++) {
+    const item = body.input[i];
+    const key = toolFrameKeys.get(item);
+    if (!key || (!pendingKeys && !retiredToolFrames.has(key))) continue;
+    if (pendingKeys) pendingKeys.add(key);
+    item.content = [{ type: "input_text", text: "[Historical tool screenshot unavailable after vision upload failure. Keep the recorded results. Reopen the source only if visual details are still needed.]" }];
+    toolFrameKeys.delete(item);
+    count++;
+  }
+  return count;
+}
+
 function bridgeVisionToolOutputs(body, isCompaction) {
   if (!body || !Array.isArray(body.input)) return;
   const newInput = [];
@@ -1763,13 +1798,17 @@ function bridgeVisionToolOutputs(body, isCompaction) {
       newInput.push(cleanItem);
 
       for (const img of imageBlocks) {
-        newInput.push({
+        const frame = {
           role: "user",
           content: [
             { type: "input_text", text: "[Attached screenshot image from tool]:" },
             img
           ]
-        });
+        };
+        if (item.call_id) toolFrameKeys.set(frame, crypto.createHash("sha256")
+          .update(JSON.stringify([body.client_metadata?.thread_id || requestCacheKey(body), item.call_id]))
+          .update(img.image_url).digest("hex"));
+        newInput.push(frame);
       }
     } else {
       newInput.push(item);
@@ -3524,6 +3563,7 @@ function prepareRequest(original) {
   if (preCompactionHistory.removed) diag(`POST_COMPACT history_pruned removed_items=${preCompactionHistory.removed}`);
   const postCompactPruning = prunePostCompactionUserHistory(body);
   bridgeVisionToolOutputs(body, isCompaction);
+  retireHistoricalFrames(body);
   const postCompactToolPruning = isCompaction
     ? prunePostCompactionToolOutputs(body)
     : { truncated: 0, beforeChars: 0, afterChars: 0, deferred: true };
@@ -5595,6 +5635,8 @@ function createServer() {
         let upstreamFinished = false;
         let downstreamClosed = false;
         let responseCommitted = false;
+        let visionRetries = 0;
+        const pendingFrameKeys = new Set();
         let responseCompletedForwarded = false;
         let retryTimer = null;
         let ureq = null;
@@ -5629,6 +5671,10 @@ function createServer() {
           retryTimer = setTimeout(async () => {
             retryTimer = null;
             if (downstreamClosed || res.writableEnded || res.destroyed) return;
+            if (reason === "image_position_upload_failed" && visionRetries === 1) {
+              await probeVisionBackend(requestMeta.prepared.body.model, () => downstreamClosed || res.destroyed);
+              if (downstreamClosed || res.writableEnded || res.destroyed) return;
+            }
             if (usesTemplateThinking() && requestMeta.prepared && !requestMeta.isCompaction) {
               await refreshUpstreamProps(true);
               const prepared = requestMeta.prepared;
@@ -5677,8 +5723,20 @@ function createServer() {
             const writeTranslated = lines => {
               if (!Array.isArray(lines) || !lines.length) return;
               if (!responseCommitted) {
+                if (lines.every(line => {
+                  if (line.startsWith(":")) return true;
+                  try { return ["response.created", "response.in_progress", "response.queued"].includes(JSON.parse(line.slice(5)).type); }
+                  catch { return false; }
+                })) {
+                  for (const line of lines) {
+                    if (!line.startsWith(":") && attemptBuffer.length < 3) attemptBuffer.push(line);
+                  }
+                  return;
+                }
+                if (!heartbeatStarted) lines = attemptBuffer.concat(lines);
+                attemptBuffer.length = 0;
                 responseCommitted = true;
-                diag("SSE_LIVE_COMMIT first_event_forwarded");
+                diag("SSE_LIVE_COMMIT first_payload_forwarded");
               }
               for (const line of lines) {
                 res.write(line);
@@ -5688,7 +5746,14 @@ function createServer() {
                 try {
                   const t = JSON.parse(payload)?.type;
                   if (t === "response.created") responseCreatedForwarded = true;
-                  if (t === "response.completed") responseCompletedForwarded = true;
+                  if (t === "response.completed") {
+                    responseCompletedForwarded = true;
+                    for (const key of pendingFrameKeys) {
+                      retiredToolFrames.add(key);
+                      if (retiredToolFrames.size > 256) retiredToolFrames.delete(retiredToolFrames.values().next().value);
+                    }
+                    if (visionRetries) diag(`VISION_RECOVERED retries=${visionRetries} historical_frames_removed=${pendingFrameKeys.size}`);
+                  }
                 } catch {}
               }
             };
@@ -5700,6 +5765,7 @@ function createServer() {
                 return out;
               };
               const feedLine = line => {
+                if (streamFinished) return;
                 if (!line.startsWith("data:")) {
                   onEventLine(targetTr.translate(line));
                   return;
@@ -5717,6 +5783,36 @@ function createServer() {
                 }
                 let evt = null;
                 try { evt = JSON.parse(payload); } catch {}
+                const imageFailure = ["response.failed", "error", "response.incomplete"].includes(evt?.type) &&
+                  /\bimage position upload failed\b/i.test(evt.response?.error?.message || evt.error?.message || evt.message || "");
+                if (onPrimaryCompleted && !responseCommitted && !downstreamClosed && imageFailure) {
+                  const body = requestMeta.prepared?.body;
+                  if (body && visionRetries < 2 && attempt < UPSTREAM_RETRY_ATTEMPTS) {
+                    const removed = visionRetries ? retireHistoricalFrames(body, pendingFrameKeys) : 0;
+                    if (removed) {
+                      outbound = Buffer.from(JSON.stringify(body));
+                      headers["content-length"] = String(outbound.length);
+                      requestMeta.requestChars = estimateRequestChars(body);
+                    }
+                    if (scheduleUpstreamRetry(attempt, "image_position_upload_failed")) {
+                      visionRetries++;
+                      diag(`VISION_RETRY retry=${visionRetries} historical_frames_removed=${removed}`);
+                      streamFinished = attemptState.done = true;
+                      attemptBuffer.length = 0;
+                      ures.destroy();
+                      return;
+                    }
+                  }
+                }
+                if (onPrimaryCompleted && (imageFailure || ["response.failed", "error"].includes(evt?.type))) {
+                  streamFinished = attemptState.done = upstreamFinished = true;
+                  clearInterval(heartbeatInterval);
+                  onEventLine(targetTr.translate(line));
+                  diag("STREAM_END ERROR explicit_upstream_failure");
+                  res.end();
+                  ures.destroy();
+                  return;
+                }
                 if (evt && typeof evt === "object" && (evt.object === "chat.completion.chunk" || Array.isArray(evt.choices))) {
                   if (!chatAdapter.started) onEventLine(translateThrough(chatAdapter.start()));
                   onEventLine(translateThrough(chatAdapter.process(evt)));
@@ -5734,12 +5830,12 @@ function createServer() {
             ures.setEncoding("utf8");
 
             const finishBrokenStream = reason => {
-              clearInterval(heartbeatInterval);
               if (streamFinished || attemptState.done) return;
               streamFinished = true;
               attemptState.done = true;
               attemptBuffer.length = 0;
               if (scheduleUpstreamRetry(attempt, reason)) return;
+              clearInterval(heartbeatInterval);
               upstreamFinished = true;
               diag(`${reason} retries_exhausted=${attempt}`);
               if (!res.writableEnded && !res.destroyed) {
@@ -5773,6 +5869,7 @@ function createServer() {
                 primaryPipe.feedLine(pending);
                 pending = "";
               }
+              if (streamFinished) return;
               primaryPipe.flushChat();
 
               const buildAutoContinueRequest = (sourceTr, fallbackText, isChained) => {
@@ -8030,6 +8127,14 @@ ${concreteNextAction}`;
     if (JSON.stringify(nextVision.slice(0, visionPrepared.body.input.length)) !== JSON.stringify(visionPrepared.body.input) ||
         nextVision.at(-1)?.content?.at(-1)?.image_url !== "data:image/png;base64,BBBB") {
       throw new Error("appended screenshot changed the prior vision prefix");
+    }
+    const pendingFrames = new Set();
+    if (retireHistoricalFrames({ input: nextVision }, pendingFrames) !== 1 || pendingFrames.size !== 1 ||
+        JSON.stringify(nextVision).includes("A".repeat(100)) ||
+        nextVision.at(-1)?.content?.at(-1)?.image_url !== "data:image/png;base64,BBBB" ||
+        retireHistoricalFrames(visionPrepared.body, pendingFrames) !== 0 ||
+        !JSON.stringify(prepareRequest(secondVisionReq).body.input).includes("A".repeat(100))) {
+      throw new Error("vision fallback removed a fresh frame or persisted an unconfirmed recovery");
     }
     const compactVision = clone(secondVisionReq);
     bridgeVisionToolOutputs(compactVision, true);
