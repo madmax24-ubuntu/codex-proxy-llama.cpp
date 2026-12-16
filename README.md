@@ -2,67 +2,56 @@
 
 [![CI](https://github.com/madmax24-ubuntu/codex-local-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/madmax24-ubuntu/codex-local-agent/actions/workflows/ci.yml)
 
-Run a local coding agent in Codex CLI or the Codex IDE extension with [llama.cpp](https://github.com/ggml-org/llama.cpp). Codex Local Agent helps your model follow a plan, use MCP tools, edit files with native diffs, and pick up long tasks after context compaction.
+**Use your local model in Codex CLI or the Codex IDE extension, from the first bug report to a reviewed patch.** Codex Local Agent connects Codex to [llama.cpp](https://github.com/ggml-org/llama.cpp) and helps the model plan work, use tools, check results, and resume after interruptions.
 
-[Русская документация](docs/README.ru.md)
+[Quick start](#quick-start) · [Tested models](#tested-models-and-codex-versions) · [Русская документация](docs/README.ru.md)
+
+## What the agent brings to a coding session
+
+Suppose you ask the agent to fix a freeze, then add “keep the current UI and don't publish anything.” The harness helps it retain both instructions, compare the same workload before and after the change, and carry the last verified step through context compaction. You can inspect the diff in Codex and request an independent review.
+
+| Capability | How it helps |
+| --- | --- |
+| **Task guidance** | Recognizes common English and Russian requests, follow-ups, and some typos. It preserves your text and adds short hints locally, with no extra model call. |
+| **Planning and verification** | Tracks requested outcomes and checks tool history for edits, commits, and test results. If the model stops at a progress update, the harness can prompt it to continue unfinished work. |
+| **Clarifying questions** | Prioritizes a native question card when you ask to decide first or a consequential choice remains open. After your answer, execution can resume with the original constraints. |
+| **Native edits** | Translates `apply_patch` into a structured function and restores the native Codex call, keeping edits visible in the IDE diff view. |
+| **MCP tools** | Exposes namespaced tools as plain functions for llama.cpp and maps calls back to the right server. The optional supervisor restarts failed MCP processes and restores the tool catalog. |
+| **Skills and utilities** | Helps the model locate installed skills and command-line tools. Remote skill discovery is opt-in. |
+| **Independent review** | A Codex subagent can check a change against your requirements while the main agent retains responsibility for the result. |
+| **Long tasks** | Checkpoints preserve the goal, plan, constraints, recent evidence, and next step. The harness keeps full local checkpoints and can recover a working summary if compaction is cut short. |
+| **Project memory** | Reuses relevant, verified work across sessions in the same workspace. Bounded retrieval, deduplication, and redaction limit what goes into the next prompt. |
+| **Recovery** | Detects repeated failing calls, suggests a different approach, and retries eligible connection failures. Malformed tool calls can be retried through the structured interface. |
+| **Vision and prompt reuse** | Passes images to compatible models, folds large inline payloads, and keeps tool schemas stable to improve prompt cache reuse. |
+| **Model controls** | Calculates usable context from the server limit, reserves response space, and adapts reasoning levels to advertised capabilities. Qwen and generic profiles are available. |
 
 ## How it works
 
-The harness runs between Codex and your local or remote llama.cpp server. Its Node.js proxy translates Responses API events and tool calls. Codex handles tool execution, approvals, and the user interface. Your model makes the decisions.
+The Node.js proxy runs between Codex and a local or remote llama.cpp server. It translates Responses API events, replays tool history, preserves `AGENTS.md` guidance, and handles streaming, cancellation, and usage reporting. Codex handles tool execution, approvals, and the interface. The model still decides how to solve the task.
 
-For example, ask the agent to fix a regression. The harness can suggest reproducing the failure, preserve the current plan and test evidence in a checkpoint, and prompt the model to rerun the failing case. Enable `--subagents` for an independent review or `--user-input` for clarification cards.
+- Install interactively or automate setup with Python. The core proxy and installer require no npm or pip packages.
+- Use `--user-input` for questions in Default mode, or set `default_mode_request_user_input = true` under `[features]`. Use `--subagents` for one reviewer at a time with low reasoning effort and no nested delegation. Both agents share generation capacity on a single-slot server.
+- Use `--windows-mxc` for Workspace permissions with MXC on compatible Windows builds. Codex manages the sandbox.
+- Set `CODEX_REMOTE_SKILL_LOOKUP=1` to enable remote lookup or `CODEX_PROMPT_HINTS=0` to disable task hints. Hint selection is heuristic. Cache reuse depends on the shared prompt prefix and server resources.
 
-## Features
+## Tested models and Codex versions
 
-### Task guidance and questions
+| Tested configuration | Context window |
+| --- | ---: |
+| **Qwen4-35B-Swift-GSQ** on Strata | **262K** (262,144 tokens) |
+| **Inkling-2 Mini Swift GSQ** | **120K** |
+| **Qwen 3.8-27B** · `Q3_K - Large` on llama.cpp | 120,064 tokens |
 
-The proxy recognizes common English and Russian requests, including follow-ups and some typos. It keeps the original text and appends short task-specific guidance when appropriate. The rules run locally without a second model call. Hints are reused within the session while cached. Set `CODEX_PROMPT_HINTS=0` before starting the proxy to disable them.
+These are context windows used in testing. They do not establish maximum model capacity, speed, or equal tool reliability across models.
 
-Use the installer option `--user-input` to enable native questions in Default mode on compatible Codex clients. For existing configurations, set `default_mode_request_user_input = true` under `[features]`. When the client offers the question tool, the proxy can prioritize it for explicit requests to ask first and for unresolved choices, such as a redesign with no chosen style. Once the client returns an answer, the proxy stops forcing that question. Recognition is heuristic and the client and model must support tool calls.
-
-### Long tasks and tool use
-
-- **Context and memory.** Checkpoints carry the active request, constraints, progress, and next step. Project memory retrieves relevant records from earlier sessions.
-- **Recovery.** When tool calls fail repeatedly, the harness prompts the model to change its approach. It also handles interrupted streams and incomplete checkpoints.
-- **Skills and local utilities.** The harness helps the model discover installed skills and tools. Remote skill lookup is opt-in.
-- **Prompt caching.** The proxy keeps tool schemas in a stable order and attaches guidance near the relevant turn. Cache reuse depends on the server, available memory, and shared prompt prefix.
-- **Images.** The vision bridge handles image inputs and folds large inline payloads in tool history according to the configured limits.
-
-### Codex compatibility
-- Codex namespace tools flattened for llama.cpp and restored in responses.
-- Native Codex `apply_patch` bridged through a strict function schema and translated back to a freeform tool call, preserving the IDE diff view.
-- Function/custom tool history replay across turns.
-- Correct SSE event framing, completion usage normalization, abort propagation, and broken-stream diagnostics.
-- Tool-step chatter suppression without hiding the final assistant answer.
-- Structured compaction that deterministically preserves the active user request and plan, repairs stale or reasoning-only checkpoints, suppresses compaction reasoning from the UI, and keeps full cold checkpoints.
-- Fresh-tail recovery metadata instead of silently reusing a stale checkpoint when compaction output is invalid.
-- Persistent project-scoped episodic memory with evidence-gated writes, relevance retrieval, secret redaction, and a bounded prompt footprint.
-- Pre-commit validation instructions for agentic sessions.
-- Full `AGENTS.md` lifecycle protection: automatically normalizes instruction envelopes from user/developer/system turns into top-level system instructions, preserves them across context compactions, and provides dynamic disk fallback loading.
-- Exact effective-context calculation from llama.cpp `n_ctx`.
-- Qwen and generic reasoning profiles with configurable budgets.
-- Interactive and fully non-interactive Python installer.
-- No npm or pip dependencies.
+**Tested on Windows** with Codex core `0.177.1` and portable IDE extension `openai.chatgpt-26.825.51511`. Compatibility with other Codex versions is not guaranteed.
 
 ## Requirements
 
-- Node.js 18 or newer.
-- Python 3.10 or newer for installation and diagnostics.
+- Node.js 18+ and Python 3.10+ for setup and diagnostics.
+- Codex CLI or the Codex IDE extension with custom provider support.
 - A recent llama.cpp server exposing `/v1/models` and `/v1/responses`.
-- A model and chat template capable of reliable tool calling.
-- Codex CLI or the Codex IDE extension with custom model-provider support.
-
-The proxy cannot add tool-calling ability to a model that does not have it. Models trained for agentic coding and tool use work best.
-
-## Tested Codex & Model compatibility
-
-The refreshed v1.1.0 recovers a usable checkpoint if compaction reaches its output limit, retries malformed XML tool calls through the structured interface, and collects test results from running shell sessions. It adapts reasoning levels to the model's advertised choices. Project memory records completed work backed by successful checks. Remote skill lookup is opt-in via `CODEX_REMOTE_SKILL_LOOKUP=1`.
-
-- **Tested Windows setup:** Codex core `0.177.1` with portable IDE extension `openai.chatgpt-26.825.51511`. Compatibility with other Codex versions is not guaranteed. Windows MXC is configured in Codex itself.
-
-The installer accepts `--subagents` for one native Codex subagent at a time (Low reasoning, no nesting), `--user-input` for clarification cards in Default mode, and `--windows-mxc` for Workspace permissions with MXC on compatible Windows builds. These options configure Codex and require an installed core that supports them. With one llama.cpp slot, delegation adds a second opinion and shares the same generation capacity.
-- **Tested Model:** Extensively verified in multi-step agentic production sessions on **Qwen 3.8-27B** (27.3B parameters, `Q3_K - Large` quantization, 120,064 token context window in llama.cpp).
-- **Performance.** Measure prompt reuse and latency on your own model, server build, and workload.
+- A model and chat template that support tool calling. Image input requires a vision-capable setup.
 
 
 ## Quick start
@@ -147,13 +136,13 @@ Use `--dry-run` to inspect the calculated settings without writing files. Use `-
 
 Codex applies `effective_context_window_percent` to the catalog context size. The installer reverse-calculates the advertised value so the effective value is an exact safe target at or below llama.cpp's live `n_ctx`.
 
-For example:
+For the 262K Strata setup, use `--usable-context 262144` with a server reporting at least 262,144 tokens per slot. The installer leaves a small margin by default if you omit this option.
 
 ```text
-llama.cpp n_ctx:      120064
-advertised to Codex:  126316
+llama.cpp n_ctx:      262144
+advertised to Codex:  275942
 effective percent:        95
-Codex effective:      120000
+Codex effective:      262144
 ```
 
 The auto-compaction threshold stays below the effective limit to leave room for reasoning and the response.
@@ -219,9 +208,17 @@ The installer creates:
 
 ## Episodic memory
 
-The proxy automatically remembers a completed task only when its history contains test or commit evidence. Memories are isolated by workspace, deduplicated, redacted before writing, and reused in later sessions only when their terms overlap the current request. At most three entries and 1200 characters are injected once per task, including after compaction when relevant; injection is suppressed when the user reports that an earlier result regressed or failed.
+Automatic memory writes require evidence of a test and either an applied patch or a commit. Memories are isolated by workspace, deduplicated, and redacted before writing. The installer limits retrieval to three relevant entries and 1,200 characters by default. When you report that a previous solution failed, the proxy suppresses memory injection for that request.
 
 By default data is stored atomically in readable `memory/memory.json`, with a second `memory-backup.json` export. Set `CODEX_MEMORY_BACKEND=sqlite` to use the built-in `node:sqlite` backend on a Node.js version that provides it.
+
+Inspect saved entries or remove one by ID.
+
+```bash
+node proxy.js --memory-list
+node proxy.js --memory-list /path/to/project
+node proxy.js --memory-forget MEMORY_ID
+```
 
 ## Resilient MCP servers
 
@@ -244,12 +241,6 @@ The supervisor aggregates paginated `tools/list` responses before returning the 
 
 The generated Codex configuration disables deferred MCP discovery for local models and leaves `tool_mode` unset. This keeps callable MCP namespaces visible to non-OpenAI models on current Codex builds. Restart Codex after changing these settings; an already-running or resumed legacy thread can retain its old tool catalog.
 
-Inspect or remove entries:
-
-```bash
-node proxy.js --memory-list
-node proxy.js --memory-list /path/to/project
-node proxy.js --memory-forget MEMORY_ID
 ## Automated Context & Vision Configuration
 
 Use `set_context_size.js` to automatically calculate and synchronize all thresholds across `config.toml`, `model_catalog.json`, `prepare_config.js`, and `.bat`:
