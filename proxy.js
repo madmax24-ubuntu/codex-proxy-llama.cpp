@@ -1445,6 +1445,7 @@ function failedCheck(output) {
 
 function completionProof(items, previous = [], audit) {
   const proofs = new Set(previous);
+  const observations = new Set();
   const pending = new Map();
   const checks = new Map();
   let agent = previous.find(value => value.startsWith("reviewer="))?.slice(9);
@@ -1453,6 +1454,7 @@ function completionProof(items, previous = [], audit) {
     if (id && (item.type === "function_call" || item.type === "custom_tool_call")) {
       const name = String(item.name || "").split("::").at(-1).replace(/^multi_agent_v\d+__/, "");
       const mcp = item.namespace ? flatNs(item.namespace, name) : name;
+      if (/(?:^|__)(?:run_js|evaluate|browser_evaluate|browser_snapshot|browser_take_screenshot|screenshot|view_image|validate(?:_[\w-]+)?|verify(?:_[\w-]+)?|run_tests|test_runner)$/i.test(mcp)) observations.add(id);
       if (/^mcp__[\w-]+__[\w-]+$/.test(mcp)) {
         pending.set(id, "denied=" + mcp);
         continue;
@@ -1478,6 +1480,7 @@ function completionProof(items, previous = [], audit) {
         continue;
       }
       const command = /^(?:exec_command|shell_command)$/i.test(name) ? shellCommandText(typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments)).trim() : "";
+      if (/^(?:(?:node|python3?|py|pwsh|powershell)(?:\.exe)?\s+(?:-File\s+)?\S*(?:smoke|verify|validate|check|test)[\w.-]*\.(?:m?js|py|ps1)|(?:npm|pnpm|yarn)(?:\.cmd)?\s+run\s+(?:check|verify|smoke|validate)(?:[:\-]\S+)?)(?:\s|$)/i.test(command) && !/[;&|\r\n]/.test(command)) observations.add(id);
       if (/^(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?test\s*;\s*(?:echo|Write-Output)\s+"EXIT=\$LASTEXITCODE"\s*;\s*(?:npm|pnpm|yarn)(?:\.cmd)?\s+run\s+build\s*;\s*(?:echo|Write-Output)\s+"EXIT=\$LASTEXITCODE"\s*;?$/i.test(command)) {
         pending.set(id, "marked-checks");
         continue;
@@ -1497,7 +1500,16 @@ function completionProof(items, previous = [], audit) {
       else if (kind && (kind === "commit" || !/[;&|\r\n]/.test(command))) pending.set(id, kind);
       continue;
     }
-    if (!["function_call_output", "custom_tool_call_output"].includes(item?.type) || !pending.has(id)) continue;
+    if (!["function_call_output", "custom_tool_call_output"].includes(item?.type)) continue;
+    if (observations.delete(id)) {
+      const observed = toolOutputText(item);
+      proofs.delete("observed");
+      if (observed.trim() && !failedCheck(observed) &&
+          !/(?:process running with session|tool call failed|transport closed|unknown MCP|MCP error|requires approval|timed out|not connected|^\s*error\b|"(?:isError|failed)"\s*:\s*true|"(?:ok|success|passed)"\s*:\s*false|"errors"\s*:\s*[1-9]|"status"\s*:\s*"(?:pending|queued|running|failed|error)")/im.test(observed)) {
+        proofs.add("observed");
+      }
+    }
+    if (!pending.has(id)) continue;
     const kind = pending.get(id);
     pending.delete(id);
     const output = toolOutputText(item);
@@ -1584,6 +1596,8 @@ function completionProof(items, previous = [], audit) {
       if (/(?:success[.!]|successfully|files? updated|updated the following|exit code:\s*0\b|exited with code 0\b|"exit_code"\s*:\s*0\b)/i.test(output) && classifyToolOutcome(output) === "ok" && !/verification failed|invalid patch|aborted|rejected/i.test(output)) {
         proofs.delete("failed-edit");
         proofs.add("edit");
+        proofs.delete("observed");
+        observations.clear();
         proofs.delete("tests");
         proofs.delete("build");
         proofs.delete("commit");
@@ -1918,7 +1932,7 @@ function isAgentsInstructionEnvelope(text) {
   const value = String(text || "").trimStart();
   return /^#\s*AGENTS\.md instructions\b/i.test(value) ||
     /^<INSTRUCTIONS>(?:\s|$)/i.test(value) ||
-    /###\s*ROLE:\s*AUTONOMOUS PRAGMATIC ENGINEER/i.test(value);
+    /^###\s*ROLE:\s*AUTONOMOUS PRAGMATIC ENGINEER/i.test(value);
 }
 
 function isUserControlEnvelope(text) {
@@ -2905,7 +2919,7 @@ function prunePreCompactionHistory(body) {
   for (const item of body.input.slice(0, summaryIndex)) {
     const role = String(item?.role || "").toLowerCase();
     const text = messageContentText(item?.content);
-    if ((role === "system" || role === "developer" || isAgentsInstructionEnvelope(text)) && text) {
+    if ((role === "system" || role === "developer" || (role === "user" && isAgentsInstructionEnvelope(text))) && text) {
       preservedInstructions.push(text);
     } else if (text) {
       const envMatch = text.match(/<environment_context>[\s\S]*?<\/environment_context>/i);
@@ -3258,11 +3272,7 @@ function normalizeInstructionMessages(body) {
 }
 
 function loadGlobalAgentsMarkdown() {
-  const candidates = [
-    process.env.CODEX_HOME ? path.join(process.env.CODEX_HOME, "AGENTS.md") : null,
-    path.join(__dirname, "AGENTS.md"),
-    os.homedir() ? path.join(os.homedir(), ".codex", "AGENTS.md") : null
-  ].filter(Boolean);
+  const candidates = [path.join(process.env.CODEX_HOME || __dirname, "AGENTS.md")];
 
   for (const candidate of candidates) {
     try {
@@ -3286,17 +3296,24 @@ function getGlobalAgentsInstructions() {
   return cachedGlobalAgents;
 }
 
-function ensureGlobalAgentsInstructions(body) {
+function ensureGlobalAgentsInstructions(body, defaults = getGlobalAgentsInstructions()) {
   if (!body || typeof body !== "object") return false;
   const current = typeof body.instructions === "string" ? body.instructions : "";
-  if (isAgentsInstructionEnvelope(current) || current.includes("ROLE: AUTONOMOUS PRAGMATIC ENGINEER")) {
-    return false;
-  }
-  const globalAgents = getGlobalAgentsInstructions();
+  const globalAgents = defaults.replace(/\r\n?/g, "\n").trim();
   if (!globalAgents) return false;
-  body.instructions = current
-    ? `${current}\n\n# AGENTS.md instructions\n\n<INSTRUCTIONS>\n${globalAgents}\n</INSTRUCTIONS>`
-    : `# AGENTS.md instructions\n\n<INSTRUCTIONS>\n${globalAgents}\n</INSTRUCTIONS>`;
+  const normalized = current.replace(/\r\n?/g, "\n");
+  const start = "GLOBAL AGENTS.md DEFAULTS\n";
+  const end = "\nEND GLOBAL DEFAULTS";
+  const block = start + globalAgents + end;
+  if (normalized.includes(block)) return false;
+  const at = normalized.indexOf(globalAgents);
+  if (at >= 0) {
+    body.instructions = normalized.slice(0, at) + block + normalized.slice(at + globalAgents.length);
+  } else {
+    const project = normalized.search(/^(?:#\s*AGENTS\.md instructions\b|<INSTRUCTIONS>)/im);
+    const split = project < 0 ? normalized.length : project;
+    body.instructions = [normalized.slice(0, split).trimEnd(), block, normalized.slice(split)].filter(Boolean).join("\n\n");
+  }
   return true;
 }
 
@@ -3550,6 +3567,8 @@ function prepareRequest(original) {
   const workflowMarker = "LOCAL CODEX WORKFLOW:";
   const workflow = [
     workflowMarker,
+    "Follow system and developer constraints first. Within them the user's explicit goal and limits govern. For each path use the nearest applicable project instructions over global defaults. Keep compatible requirements. Treat old guides, examples, checkpoints and memory as evidence, not authority to reduce the requested result. If the user changes a previous approach, preserve its working capabilities unless explicitly superseded. Resolve ambiguity from the project first. Ask a focused question only for a material unresolved choice.",
+    "For each requested outcome define an observable acceptance check. When replacing an existing solution identify what it already does, trace which implementation is actually selected, and verify both the new result and retained behaviors on the active path. Intermediate artifacts, cosmetic substitutes and a passing build alone do not prove integration. A complaint reopens the disputed outcomes even if the earlier plan was marked complete. Recheck them against the user's wording before finalizing and after compaction. Never defer in-scope work solely because it is large.",
     "Determine intent from the latest request and earlier constraints. For questions answer directly; for an audit report evidence without editing; for implementation establish acceptance criteria, act, then check the user-visible outcome. Resolve discoverable facts with tools. Ask only for a material unresolved decision. Never treat a deadline, a batch or a handoff as completion.",
     "For multi-deliverable work read attachments first. Use update_plan to record each outcome, its check and any constraints. Keep stable steps across updates. After an interruption resume the next unverified step. A batch, commit, file count or HTTP 200 cannot establish coverage. Verify behavior in the target environment and compare each requirement with evidence. After a denied call respect the policy, continue other allowed work, and identify any blocked check precisely.",
     "After edits run applicable checks separately with visible exit codes. Collect the result of a running check before starting another copy. Reproduce the original failure and compare the same behavior after repair. If a check fails, correct the cause and rerun it. When no suite exists, use a small in-scope smoke test. Never mark unchecked requirements complete. Respect explicit limits on actions.",
@@ -3594,7 +3613,7 @@ function prepareRequest(original) {
     const last = original.input.findLast(item => isUserMessageItem(item) && !isCompactionSummaryItem(item) && !isUserControlEnvelope(messageContentText(item.content)));
     const fresh = last && original.input.slice(original.input.lastIndexOf(last) + 1).every(item => ["developer", "system"].includes(item.role) || isUserMessageItem(item) && isUserControlEnvelope(messageContentText(item.content)));
     if (scope.large && fresh && !scope.attachment && !deliveryPlan(scope).some(step => step.status !== "completed") &&
-        !/(?:без плана|не составляй план|skip (?:the )?plan|no plan)/iu.test(scope.request)) {
+        !/(?:без плана|не составляй план|skip (?:the )?plan|no plan|(?:не используй(?:те)?|do not use|never use|disable)\s+`?update_plan)/iu.test(scope.request + "\n" + workflowRules(original))) {
       body.tool_choice = { type: "function", name: planner, function: { name: planner } };
       diag("WORKFLOW initial plan requested");
     }
@@ -4020,17 +4039,21 @@ function allowReview(body, gaps, spawn) {
   return true;
 }
 
+function workflowRules(body) {
+  return [body.instructions?.split?.("LOCAL CODEX WORKFLOW:")[0], ...(body.input || []).filter(x => x.role === "developer" || x.role === "system" ||
+    x.role === "user" && isAgentsInstructionEnvelope(messageContentText(x.content))).map(x => messageContentText(x.content))].join("\n");
+}
+
 function reviewAuthorized(body, scope) {
-  if (soloRequest(scope.request)) return false;
-  const rules = [body.instructions, ...body.input.filter(x => x.role === "developer" ||
-    x.role === "user" && /^# AGENTS\.md instructions/i.test(messageContentText(x.content))).map(x => messageContentText(x.content))].join("\n");
+  const rules = workflowRules(body);
+  if (soloRequest(scope.request) || /(?:\bno sub[- ]?agents?\b|\b(?:do not|never|don't) (?:delegate(?! recursively)|(?:use|spawn|call) (?:any )?(?:sub[- ]?agents?|spawn_agent))|без субагентов|не (?:делегируй(?:те)?|(?:используй(?:те)?|вызывай(?:те)?) субагент)|запрещено делегировать)/iu.test(rules)) return false;
   return /(?:субагент|sub[- ]?agent|spawn_agent)/iu.test(scope.request) ||
     /(?:use one available subagent|delegate one bounded|use (?:a |one )?subagent for review)/i.test(rules);
 }
 
 function checkpointProof(snapshot) {
   const value = String(snapshot || "").match(/^- DELIVERY EVIDENCE: (.+)$/m)?.[1] || "";
-  return value.split(",").filter(kind => ["edit", "tests", "build", "commit", "delegated", "review-returned", "review-failed", "failed-edit", "failed-tests", "failed-build"].includes(kind) || /^(?:running-(?:tests(?:-compound)?|build)(?:-failed)?=\d+|reviewer=[\w-]{1,80}|closed=mcp__[\w-]+|denied=mcp__[\w-]+__[\w-]+)$/.test(kind));
+  return value.split(",").filter(kind => ["edit", "observed", "tests", "build", "commit", "delegated", "review-returned", "review-failed", "failed-edit", "failed-tests", "failed-build"].includes(kind) || /^(?:running-(?:tests(?:-compound)?|build)(?:-failed)?=\d+|reviewer=[\w-]{1,80}|closed=mcp__[\w-]+|denied=mcp__[\w-]+__[\w-]+)$/.test(kind));
 }
 
 function soloRequest(request) {
@@ -4119,11 +4142,12 @@ function deliveryScope(body) {
     }
   }
   const attachment = /files pasted by the user/i.test(request);
-  const implementation = !readOnly && (attachment || /(?:сделай|реализуй|переделай|исправь|доделай|продолжай|выполни|перерисуй|оптимизируй|внедри|перепиши|я\s+(?:же\s+)?просил|полная переработка|создай|добавь|почини|обнови|настрой|разработай|\b(?:implement|build|create|add|fix|refactor|update|redesign|optimize|finish)\b)/iu.test(request));
+  const correction = !readOnly && /(?:^|\n)\s*(?:(?:задача|работа|проблема)\s+(?:вс[её]\s+ещ[её]\s+)?не\s+(?:выполнена|сделана|решена|завершена)|(?:это\s+)?(?:до сих пор|вс[её] ещ[её]) не работает|(?:the )?(?:task|work|issue) (?:is )?(?:still )?(?:not (?:done|complete|fixed|resolved)|incomplete)|still (?:broken|not working))(?=[\s.:!,]|$)/iu.test(request);
+  const implementation = !readOnly && (correction || attachment || /(?:сделай|реализуй|переделай|исправь|доделай|продолжай|выполни|перерисуй|оптимизируй|внедри|перепиши|я\s+(?:же\s+)?просил|полная переработка|создай|добавь|почини|обнови|настрой|разработай|\b(?:implement|build|create|add|fix|refactor|update|redesign|optimize|finish)\b)/iu.test(request));
   const large = implementation && (attachment || /(?:полностью|целиком|все\s+(?:пункты|этапы)|по всем пунктам|весь\s+визуал|end.to.end|all steps)/iu.test(request) ||
     (request.match(/(?:^|\s)\d+[.)]\s/g) || []).length >= 3);
   const priorProof = index < 0 ? checkpointProof(sections.get("STATE SNAPSHOT")) : [];
-  return { request, readOnly, attachment, implementation, large, current, turn: items.slice(index + 1), index, priorProof };
+  return { request, readOnly, attachment, implementation, large, correction, current, turn: items.slice(index + 1), index, priorProof };
 }
 
 function missingChecks(scope, proof) {
@@ -4131,6 +4155,11 @@ function missingChecks(scope, proof) {
   if (readOnly || /(?:не\s+жди|оставь.{0,60}в\s+фоне|do not wait|leave.{0,60}running in the background)/iu.test(request)) return [];
   const gaps = [];
   if (proof.includes("failed-edit")) gaps.push("edit failed, inspect the target and reconcile the rejected change before claiming success");
+  if ((scope.correction || scope.large && proof.includes("edit") && /(?:проверь работу|проверь результат|в действии|в рантайме|verify (?:the )?(?:result|behavior)|end.to.end)/iu.test(request)) &&
+      !proof.some(kind => ["tests", "observed"].includes(kind) || kind.startsWith("running-")) &&
+      !/(?:не (?:проверяй|запускай|тестируй)|без (?:проверок|тестов|запуска)|только код|no tests|do not (?:run|test|verify)|skip (?:verification|tests)|code only)/iu.test(request)) {
+    gaps.push("outcome check missing: reproduce the disputed behavior or inspect the actual result after the latest edit with a permitted test or suitable tool. Compare every requested outcome against direct evidence. Respect limits and report a real blocker if verification is unavailable");
+  }
   const criteria = [
     ["tests", /(?:запусти тесты|прогони тесты|протестируй|run (?:the )?tests|npm(?:\.cmd)? test|node --test|pytest)/iu, /(?:не (?:запускай|прогоняй) тесты|тесты не (?:запускай|запускать|нужны)|без тестов|не тестируй|skip tests|no tests|do not run tests)/iu],
     ["build", /(?:npm(?:\.cmd)? run build|проверь сборку|собери проект|run the build)/iu, /(?:не запускай сборку|сборку не запускай|не собирай|без сборки|skip build|do not build)/iu]
@@ -4143,6 +4172,18 @@ function missingChecks(scope, proof) {
     else if (!proof.includes(kind) && required.test(request)) gaps.push("no confirmed " + kind + " for current state, verify with an isolated command without chaining or pipes, or identify the exact limitation");
   }
   return gaps;
+}
+
+function outstandingOutcome(text) {
+  const lines = String(text).replace(/^\s*`{3}[^\n]*\n[\s\S]*?^\s*`{3}\s*$/gm, "").split(/\r?\n/);
+  return lines.some(line => {
+    const value = line.replace(/[*_#]/g, "").trim();
+    if (/^(?:>|по (?:твоей|вашей) просьбе|как просили|вне (?:задачи|объ[её]ма)|out of scope|as requested|optional\b)/iu.test(value)) return false;
+    if (/^(?:[-•]\s*)?(?:не (?:сделано|доделано|реализовано|выполнено|завершено|готово)|not (?:done|implemented|completed)|unfinished|still missing|remaining (?:requirements|deliverables))\s*(?:\([^)]{1,60}\)\s*)?[:—-](?!\s*(?:нет|ничего|none|n\/a)[.!]?$)/iu.test(value)) return true;
+    if (/^(?:ранее|до исправления|до правок|было:|previously|before the fix|before:)/iu.test(value)) return false;
+    return /(?:выполнен[аоы]?\s+(?:только\s+)?частично|задача\s+не\s+(?:выполнена|завершена)|не\s+(?:доделал|перерабатывал|проверял|реализовал)|лишь часть|часть задачи|only partially complete|осталось (?:реализовать|внедрить|доделать))/iu.test(value) ||
+      /(?:не (?:делал(?:ась|ись)|реализован[аоы]?|внедр[её]н[аоы]?|заверш[её]н[аоы]?))(?=[.,;]|$)|\b(?:was|were|is|are) (?:still )?not (?:implemented|integrated|finished)\b/iu.test(value);
+  });
 }
 
 function unfinishedDelivery(text, body, gaps = []) {
@@ -4168,11 +4209,10 @@ function unfinishedDelivery(text, body, gaps = []) {
   gaps.push(...missingChecks(scope, proof));
   if (large && !proof.includes("edit") && !turn.some(item => /^(?:custom_tool_call|function_call)$/.test(item.type) && !/update_plan$/.test(item.name)) &&
       /^(?:готово|сделано|выполнено|done|completed)[.!:\s]|^вс[её] (?:исправлено|выполнено)/iu.test(text.trim())) gaps.push("verify the workspace against each requested outcome before claiming completion, avoid unnecessary edits");
-  if (gaps.length) return true;
-  if (/(?:выполнен[аоы]?\s+(?:только\s+)?частично|задача\s+не\s+(?:выполнена|завершена)|не\s+(?:доделал|перерабатывал|проверял|реализовал)|лишь часть|часть задачи|only partially complete)/iu.test(text)) {
-    gaps.push("partial implementation reported, address outstanding requirements");
-    return true;
+  if (implementation && outstandingOutcome(text)) {
+    gaps.push("partial implementation reported: compare the draft with each original requirement and later correction, reopen omitted in-scope outcomes, implement and verify them. Ignore optional work and explicit exclusions. Ask only if a material choice remains unresolved");
   }
+  if (gaps.length) return true;
   return (large || steps >= 4) && !solo && !proof.includes("delegated") &&
     turn.some(item => item.type === "function_call" || item.type === "custom_tool_call");
 }
@@ -4187,6 +4227,8 @@ function deliveryReport(text, body, gaps) {
     if (gap.includes("build")) return "результат сборки";
     if (gap.includes("review")) return "завершение независимой проверки";
     if (gap.includes("edit failed")) return "применение правок";
+    if (gap.includes("outcome check")) return "проверка результата после последних правок";
+    if (gap.includes("partial implementation")) return "пункты, которые модель указала как незавершённые";
     return "выполнение всех требований";
   }))];
   return "Прокси не подтвердил завершение работы. Требуют проверки " + details.join(", ") + ".\n\n**Предварительный отчёт модели**\n\n" + report;
@@ -4294,6 +4336,7 @@ function projectJournalId(body, task) {
 }
 
 function incompleteOutcome(text) {
+  if (outstandingOutcome(text || "")) return true;
   return !text || /(?:блокер|недоступ|не (?:удалось|смог|получилось|заверш|выполн|провер|запуск|реализ|готов|додела|исправ)|ещ[её] предстоит|остал(?:ось|ись) (?:сделать|проверить|исправить)|частично|прерван|требуется разрешение|отказано в доступе|permission denied|not (?:verified|tested|complete|implemented)|unable to|could not|blocked by|timed out|unknown MCP server|[1-9]\d* failed)/iu.test(text);
 }
 
@@ -5369,6 +5412,7 @@ class SseTranslator {
         : null;
       const gaps = [];
       const source = this.requestMeta.completionSource ?? this.requestMeta.prepared?.body;
+      if (!this.text && !this.sawToolCall && !this.requestMeta.isCompaction) this.text = responseTextFromObject(evt.response) || "";
       const candidate = !waiting && !this.sawToolCall && !this.requestMeta.isCompaction &&
         (this.allowAutoContinue || this.continuationDepth > 0) && this.text.trim() && !hasMalformedToolMarkup(this.text) &&
         unfinishedDelivery(this.text, source, gaps);
@@ -7330,6 +7374,47 @@ function selftest() {
   const changed = toolResult("apply_patch", "edit");
   const tested = toolResult("exec_command", "npm test");
   const built = toolResult("exec_command", "npm run build");
+  {
+    const assert = require("node:assert/strict");
+    const defaults = "### ROLE: AUTONOMOUS PRAGMATIC ENGINEER\nUse the default runner.";
+    const project = "### ROLE: AUTONOMOUS PRAGMATIC ENGINEER\nUse project runner. Never delegate.";
+    for (const prefix of ["", defaults.replace(/\n/g, "\r\n") + "\r\n"]) {
+      const merged = { instructions: "System\n# AGENTS.md instructions for workspace\n<INSTRUCTIONS>\n" + prefix + project + "\n</INSTRUCTIONS>" };
+      ensureGlobalAgentsInstructions(merged, defaults);
+      assert.equal(ensureGlobalAgentsInstructions(merged, defaults), false);
+      assert.equal(merged.instructions.split("Use the default runner.").length, 2);
+      assert.ok(merged.instructions.includes(project) && merged.instructions.indexOf(defaults) < merged.instructions.indexOf(project));
+      assert.equal(reviewAuthorized(merged, { request: "Implement everything" }), false);
+    }
+    const user = content => ({ role: "user", content });
+    const revise = user("Задача не выполнена:\n1. Ошибка при импорте\n2. Пропали данные\n3. Нет отчёта");
+    const observed = [
+      { type: "function_call", namespace: "mcp__example", name: "validate_result", call_id: "validate", arguments: "{}" },
+      { type: "function_call_output", call_id: "validate", output: '{"ok":true,"records":7}' }
+    ];
+    const check = (input, message = "Готово.") => {
+      const gaps = [];
+      unfinishedDelivery(message, { input }, gaps);
+      return gaps.join(" ");
+    };
+    assert.match(check([revise, ...changed, ...built]), /outcome check/);
+    assert.match(check([revise, ...observed, ...changed]), /outcome check/);
+    assert.match(check([revise, ...changed, observed[0], { ...observed[1], output: '{"ok":false}' }]), /outcome check/);
+    assert.equal(check([revise, ...changed, ...observed]), "");
+    assert.equal(check([revise, ...changed, ...tested]), "");
+    assert.ok(checkpointProof("- DELIVERY EVIDENCE: " + completionProof(observed).join(",")).includes("observed"));
+    assert.match(check([revise, ...tested], "Готово.\nНе сделано (честно): перенос записей."), /partial implementation/);
+    assert.match(check([user("Implement a queue"), ...tested], "The retry handler was not implemented."), /partial implementation/);
+    assert.equal(check([user("Still broken. Read-only audit. Do not edit.")], "Not done: the migration"), "");
+    assert.equal(check([user("Задача не выполнена. Пока не меняй ничего.")], "Не сделано: импорт"), "");
+    assert.equal(check([user("Исправь оформление без тестов"), ...changed], "Не сделано: нет."), "");
+    assert.equal(check([user("Fix the export"), ...tested], "Previously this was not implemented. Verified now."), "");
+    const stream = new SseTranslator(toolMaps(), { allowAutoContinue: true, completionSource: { prompt_cache_key: "check-draft", input: [revise, ...tested] } });
+    stream.translate("data: " + JSON.stringify({ type: "response.completed", response: { output: [
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "Готово.\nНе сделано: проверка отката." }] }
+    ] } }));
+    assert.equal(stream.continuationReason, "delivery-review");
+  }
   const windowsTests = toolResult("exec_command", "npm.cmd test");
   const windowsBuild = toolResult("exec_command", "npm.cmd run build");
   const verifyRequest = { role: "user", content: "Исправь код, запусти тесты и проверь сборку." };
@@ -7406,6 +7491,12 @@ function selftest() {
     { type: "function_call_output", call_id: "denied1", output: "MCP tool call requires approval, but approval policy is never" }];
   const afterDenial = input => prepareRequest({ input, tools: [{ type: "namespace", name: "mcp__example", tools: ["run_js", "status"].map(name => ({ name, type: "function" })) }] }).body.tools.map(x => x.name);
   const compactAgain = input => [{ role: "user", content: COMPACT_SUMMARY_PREFIXES[0] + "\n" + enforceCompactionContinuity(validCheckpoint, buildCompactionContinuity({ input })) }];
+  const disputed = { role: "user", content: "Задача не выполнена: при экспорте теряются строки." };
+  const disputedTwice = compactAgain(compactAgain([disputed, ...changed, ...toolResult("exec_command", "node verify.js")]));
+  const restored = deliveryScope({ input: disputedTwice });
+  if (!restored.correction || !restored.priorProof.includes("observed") ||
+      !unfinishedDelivery("Готово.\nНе сделано: восстановление строк.", { input: disputedTwice }) ||
+      !incompleteOutcome("Готово.\nНе сделано (честно): возврат записей.")) throw new Error("Correction or verification lost across compaction");
   const activeCheck = [tested[0], { ...tested[1], output: "Process running with session ID 4005\nOutput:\n3 passed" }];
   const afterPoll = finishedCommand.input.slice(-2);
   const activeProof = completionProof(activeCheck);
