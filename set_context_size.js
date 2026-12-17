@@ -4,9 +4,9 @@
  *
  * Automatically recalculates and synchronizes:
  *   - model_context_window (configured context in config.toml & model_catalog.json)
- *   - model_auto_compact_token_limit (safe compaction threshold, default ~90% of effective context)
+ *   - model_auto_compact_token_limit (97% of effective context)
  *   - CODEX_POST_COMPACT_PRUNE_TRIGGER_TOKENS (emergency prune threshold in .bat & proxy)
- *   - effective_context_window_percent (95% standard)
+ *   - effective_context_window_percent (92% for the 97% threshold)
  *   - CODEX_VISION_ENABLED (toggle multimodal vision support on/off)
  *
  * Usage:
@@ -37,10 +37,10 @@ function parseTokens(arg) {
 
 function resolveDirectories() {
   const candidates = [
+    path.resolve(__dirname),
     process.env.CODEX_HOME,
     path.resolve(__dirname, "../codex-home"),
-    path.resolve(__dirname, "codex-home"),
-    path.resolve(__dirname)
+    path.resolve(__dirname, "codex-home")
   ].filter(Boolean);
 
   let codexHome = null;
@@ -55,13 +55,13 @@ function resolveDirectories() {
   return { codexHome, vscodeRoot };
 }
 
-function calculateContextParameters(liveContext, compactPct = 90, effectivePct = 95) {
-  let configured = Math.ceil(liveContext / (effectivePct / 100));
-  while (Math.floor(configured * (effectivePct / 100)) > liveContext) {
+function calculateContextParameters(liveContext, compactPct = 97, effectivePct = 92) {
+  let configured = Math.ceil(liveContext * 100 / effectivePct);
+  while (Math.floor(configured * effectivePct / 100) > liveContext) {
     configured--;
   }
-  const effective = Math.floor(configured * (effectivePct / 100));
-  const autoCompact = Math.floor(effective * (compactPct / 100));
+  const effective = Math.floor(configured * effectivePct / 100);
+  const autoCompact = Math.floor(effective * compactPct / 100);
   const pruneTrigger = Math.floor(effective * 0.933);
 
   return {
@@ -91,6 +91,7 @@ function getCurrentConfig(codexHome, vscodeRoot) {
   const batPath = path.join(vscodeRoot, "Start-Codex-Qwen-v16.bat");
   const catalogPath = path.join(codexHome, "model_catalog.json");
 
+  let effectivePercent = 92;
   let contextWindow = null;
   let autoCompact = null;
   let pruneTokens = null;
@@ -115,14 +116,15 @@ function getCurrentConfig(codexHome, vscodeRoot) {
   if (fs.existsSync(catalogPath)) {
     try {
       const cat = JSON.parse(fs.readFileSync(catalogPath, "utf8"));
-      const m = (cat.models || []).find(x => x.slug === "llm" || x.id === "llm");
+      const m = cat.models?.[0];
+      effectivePercent = m?.effective_context_window_percent || effectivePercent;
       if (m && Array.isArray(m.supported_media_types)) {
         visionEnabled = m.supported_media_types.includes("image");
       }
     } catch {}
   }
 
-  return { contextWindow, autoCompact, pruneTokens, visionEnabled };
+  return { effectivePercent, contextWindow, autoCompact, pruneTokens, visionEnabled };
 }
 
 function applyConfiguration(codexHome, vscodeRoot, requestedTokens, visionToggle, dryRun = false) {
@@ -132,7 +134,7 @@ function applyConfiguration(codexHome, vscodeRoot, requestedTokens, visionToggle
   const batPath = path.join(vscodeRoot, "Start-Codex-Qwen-v16.bat");
 
   const current = getCurrentConfig(codexHome, vscodeRoot);
-  const targetLive = requestedTokens || Math.floor((current.contextWindow || 126383) * 0.95);
+  const targetLive = requestedTokens || Math.floor((current.contextWindow || 130435) * current.effectivePercent / 100);
   const params = calculateContextParameters(targetLive);
 
   console.log("\n========================================================");
@@ -142,11 +144,11 @@ function applyConfiguration(codexHome, vscodeRoot, requestedTokens, visionToggle
     console.log(`Target Live Context (n_ctx):       ${params.liveContext.toLocaleString()} tokens`);
     console.log(`Configured Context Window:         ${params.configuredContext.toLocaleString()} tokens`);
     console.log(`Effective Window (${params.effectivePercent}%):             ${params.effectiveContext.toLocaleString()} tokens`);
-    console.log(`Auto-Compact Trigger (90%):        ${params.autoCompactTokenLimit.toLocaleString()} tokens`);
-    console.log(`Post-Compact Prune Trigger (93%):  ${params.pruneTriggerTokens.toLocaleString()} tokens`);
+    console.log(`Auto-Compact Trigger (97%):        ${params.autoCompactTokenLimit.toLocaleString()} tokens`);
+    console.log(`Post-Compact Prune Trigger (93.3%):  ${params.pruneTriggerTokens.toLocaleString()} tokens`);
     console.log(`Safety Response Cushion:           ${(params.liveContext - params.autoCompactTokenLimit).toLocaleString()} tokens`);
   } else {
-    console.log(`Context Window:                    Unchanged (${(current.contextWindow || 126383).toLocaleString()} tokens)`);
+    console.log(`Context Window:                    Unchanged (${(current.contextWindow || 130435).toLocaleString()} tokens)`);
   }
 
   if (visionToggle !== null) {
@@ -179,7 +181,7 @@ function applyConfiguration(codexHome, vscodeRoot, requestedTokens, visionToggle
       const catalog = JSON.parse(fs.readFileSync(catalogPath, "utf8"));
       let changed = false;
       for (const m of catalog.models || []) {
-        if (m.slug === "llm" || m.id === "llm") {
+        if (m === catalog.models[0]) {
           if (requestedTokens != null) {
             m.context_window = params.configuredContext;
             m.max_context_window = params.configuredContext;
@@ -263,8 +265,8 @@ function promptInteractive(codexHome, vscodeRoot) {
   console.log("    Codex Context & Vision Configuration Manager");
   console.log("========================================================");
   console.log("Current Configuration:");
-  console.log(`  - Context Window:      ${(current.contextWindow || 126383).toLocaleString()} tokens (effective: ${Math.floor((current.contextWindow || 126383)*0.95).toLocaleString()})`);
-  console.log(`  - Auto-Compact Limit:  ${(current.autoCompact || 108000).toLocaleString()} tokens`);
+  console.log(`  - Context Window:      ${(current.contextWindow || 130435).toLocaleString()} tokens (effective: ${Math.floor((current.contextWindow || 130435) * current.effectivePercent / 100).toLocaleString()})`);
+  console.log(`  - Auto-Compact Limit:  ${(current.autoCompact || 116400).toLocaleString()} tokens`);
   console.log(`  - Prune Trigger:       ${(current.pruneTokens || 112000).toLocaleString()} tokens`);
   console.log(`  - Multimodal Vision:   ${current.visionEnabled ? "ENABLED (image_url for Vision models)" : "DISABLED (text replacement for text-only models)"}`);
   console.log("========================================================");
@@ -358,8 +360,8 @@ function main() {
     console.log("========================================================");
     console.log("    Codex Context & Vision Current Status");
     console.log("========================================================");
-    console.log(`Context Window:      ${(current.contextWindow || 126383).toLocaleString()} tokens (effective: ${Math.floor((current.contextWindow || 126383)*0.95).toLocaleString()})`);
-    console.log(`Auto-Compact Limit:  ${(current.autoCompact || 108000).toLocaleString()} tokens`);
+    console.log(`Context Window:      ${(current.contextWindow || 130435).toLocaleString()} tokens (effective: ${Math.floor((current.contextWindow || 130435) * current.effectivePercent / 100).toLocaleString()})`);
+    console.log(`Auto-Compact Limit:  ${(current.autoCompact || 116400).toLocaleString()} tokens`);
     console.log(`Prune Trigger:       ${(current.pruneTokens || 112000).toLocaleString()} tokens`);
     console.log(`Multimodal Vision:   ${current.visionEnabled ? "ENABLED" : "DISABLED"}`);
     console.log("========================================================");

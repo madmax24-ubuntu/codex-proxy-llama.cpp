@@ -68,7 +68,17 @@ const LLAMA_SLOT = Number.isInteger(Number(process.env.CODEX_LLAMA_SLOT)) ? Numb
 const UPSTREAM_RETRY_ATTEMPTS = Math.max(0, Math.min(60, Number(process.env.CODEX_UPSTREAM_RETRY_ATTEMPTS || "30") || 30));
 const UPSTREAM_RETRY_BASE_MS = Math.max(100, Number(process.env.CODEX_UPSTREAM_RETRY_BASE_MS || "1000") || 1000);
 const MAX_EMERGENCY_OVERFLOW_RETRIES = 4;
-const CODEX_ADVERTISED_EFFECTIVE_CTX = Math.max(4096, Number(process.env.CODEX_ADVERTISED_EFFECTIVE_CTX || "120064") || 120064);
+const CODEX_ADVERTISED_EFFECTIVE_CTX = (() => {
+  const override = Number(process.env.CODEX_ADVERTISED_EFFECTIVE_CTX);
+  if (Number.isSafeInteger(override) && override > 0) return override;
+  try {
+    const file = path.join(process.env.CODEX_HOME || __dirname, "model_catalog.json");
+    const model = JSON.parse(fs.readFileSync(file, "utf8")).models[0];
+    const effective = Math.floor(model.context_window * model.effective_context_window_percent / 100);
+    if (Number.isSafeInteger(effective) && effective > 0) return effective;
+  } catch {}
+  return 120064;
+})();
 
 const MODEL_CONTEXT_STATE = {
   modelKey: "",
@@ -211,7 +221,7 @@ async function refreshUpstreamProps(force = false) {
 function scaleUsageForCodex(usage) {
   if (!usage || typeof usage !== "object") return usage;
   const nCtx = MODEL_CONTEXT_STATE.nCtx;
-  if (!nCtx || nCtx >= Math.floor(CODEX_ADVERTISED_EFFECTIVE_CTX * 0.92)) return usage;
+  if (!nCtx || nCtx >= CODEX_ADVERTISED_EFFECTIVE_CTX) return usage;
   const scale = CODEX_ADVERTISED_EFFECTIVE_CTX / nCtx;
   const inTok = finiteInt(usage.input_tokens ?? usage.prompt_tokens);
   const outTok = finiteInt(usage.output_tokens ?? usage.completion_tokens) || 0;
@@ -224,6 +234,11 @@ function scaleUsageForCodex(usage) {
     }
   }
   return usage;
+}
+
+function contextOverflowError(error) {
+  return /exceed_context_size_error|context_length_exceeded|exceeds the available context size|context (?:window|length|size) (?:limit )?exceeded|prompt is too long/i.test(
+    typeof error === "string" ? error : [error?.type, error?.code, error?.message].join(" "));
 }
 
 function emergencyPruneForOverflow(body, round, actualPromptTokens = 0, nCtx = 0) {
@@ -268,28 +283,29 @@ function emergencyPruneForOverflow(body, round, actualPromptTokens = 0, nCtx = 0
     const excessTokens = Math.max(4000, (actualPromptTokens && nCtx ? actualPromptTokens - nCtx : 16000) + 4096);
     const targetDropChars = Math.ceil(excessTokens * (MODEL_CONTEXT_STATE.charsPerToken || 2.8));
     let droppedChars = 0;
-    const keepHead = body.input.slice(0, 2);
-    const keepTailCount = Math.min(4, Math.max(2, body.input.length - 2));
-    const middle = body.input.slice(2, body.input.length - keepTailCount);
-    const tail = body.input.slice(body.input.length - keepTailCount);
-    const keptMiddle = [];
-    for (const item of middle) {
-      if (droppedChars < targetDropChars && !isCompactionSummaryItem(item)) {
-        droppedChars += JSON.stringify(item).length;
-        removed++;
-        continue;
+    const pairs = new Map();
+    const drop = new Set();
+    for (const [i, item] of body.input.entries()) {
+      if (!item?.call_id || i >= body.input.length - 2) continue;
+      if (["function_call", "custom_tool_call"].includes(item.type)) pairs.set(item.call_id, i);
+      if (["function_call_output", "custom_tool_call_output"].includes(item.type) && pairs.has(item.call_id)) {
+        const first = pairs.get(item.call_id);
+        drop.add(first);
+        drop.add(i);
+        droppedChars += JSON.stringify(body.input[first]).length + JSON.stringify(item).length;
+        if (droppedChars >= targetDropChars) break;
       }
-      keptMiddle.push(item);
     }
-    body.input = [...keepHead, ...keptMiddle, ...tail];
+    body.input = body.input.filter((_, i) => !drop.has(i));
+    removed = drop.size;
   } else {
-    const preserved = [];
-    for (let i = 0; i < body.input.length; i++) {
-      const it = body.input[i];
-      if (i >= body.input.length - 2 || isCompactionSummaryItem(it)) preserved.push(it);
-      else removed++;
+    for (const item of body.input) {
+      if (!["function_call_output", "custom_tool_call_output"].includes(item?.type)) continue;
+      const text = toolOutputText(item);
+      if (text.length <= 2048) continue;
+      item.output = safeSlice(text, 0, 1024) + "\n[Context overflow: output shortened. Read only missing ranges if needed.]\n" + safeSlice(text, -512);
+      pruned++;
     }
-    body.input = preserved;
   }
 
   const afterLen = JSON.stringify(body).length;
@@ -5740,6 +5756,49 @@ function createServer() {
           }, delay);
           return true;
         };
+        const retryOverflow = (error, attempt) => {
+          const body = requestMeta.prepared?.body;
+          if (!body || requestMeta.isCompaction || responseCommitted || downstreamClosed || res.destroyed || res.writableEnded) return false;
+          const prompt = Number(error?.n_prompt_tokens) || 0;
+          const limit = Number(error?.n_ctx) || effectiveNCtx();
+          if (prompt > 0 && requestMeta.requestChars > 0) calibrateTokensFromActual(requestMeta.requestChars, prompt);
+          const recovery = requestMeta.overflowRecovery;
+          while (recovery.attempts < MAX_EMERGENCY_OVERFLOW_RETRIES) {
+            const round = ++recovery.attempts;
+            const candidate = { ...body, input: Array.isArray(body.input) ? body.input.map(x => x && typeof x === "object" ? { ...x } : x) : body.input };
+            const r = emergencyPruneForOverflow(candidate, round, prompt, limit);
+            if (!r.afterLen || r.afterLen >= r.beforeLen) continue;
+            sanitizeSurrogates(candidate);
+            const bytes = Buffer.from(JSON.stringify(candidate));
+            if (bytes.length >= outbound.length) continue;
+            body.input = candidate.input;
+            outbound = bytes;
+            headers["content-length"] = String(bytes.length);
+            requestMeta.requestChars = estimateRequestChars(body);
+            diag('EMERGENCY_OVERFLOW_RECOVERY round=' + round + ' pruned=' + r.pruned + ' removed=' + r.removed + ' dropped_chars=' + (r.beforeLen - r.afterLen) + ' actual_tokens=' + prompt + ' n_ctx=' + limit);
+            upstreamFinished = false;
+            startUpstreamAttempt(attempt + 1);
+            return true;
+          }
+          return false;
+        };
+        const serveCompactFallback = status => {
+          const text = requestMeta.recoverySummary || buildCompactionRecoverySummary(requestMeta.prepared.body);
+          const tr = activeHeartbeatTranslator;
+          const id = tr.transportResponseId;
+          const response = { id, object: "response", status: "completed", output: [] };
+          const events = tr.recoveredCompactionEvents({ type: "response.completed", response }, text);
+          if (requestMeta.checkpointPath) updateCheckpointSummary(requestMeta.checkpointPath, text, null);
+          clearInterval(heartbeatInterval);
+          upstreamFinished = true;
+          if (res.headersSent || requestMeta.prepared.body.stream || String(req.headers.accept).includes("text/event-stream")) {
+            if (!res.headersSent) res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            if (!responseCreatedForwarded) res.write(tr.event({ type: "response.created", response: { id, status: "in_progress", output: [] } }));
+            for (const e of events) res.write(e);
+            res.end("data: [DONE]\\n\\n");
+          } else sendJson(res, 200, response);
+          diag("COMPACTION fallback summary served after upstream error status=" + status);
+        };
         const startUpstreamAttempt = attempt => {
           const attemptState = { done: false };
           ureq = transport.request({
@@ -5751,7 +5810,9 @@ function createServer() {
             headers
           }, ures => {
           upstreamResponse = ures;
-          if (retryableStatus(ures.statusCode || 0) && !responseCommitted && attempt < UPSTREAM_RETRY_ATTEMPTS) {
+          const inspectFailure = requestMeta.prepared?.body && (ures.statusCode || 0) >= 500 &&
+            String(ures.headers["content-type"] || "").includes("application/json");
+          if (!inspectFailure && retryableStatus(ures.statusCode || 0) && !responseCommitted && attempt < UPSTREAM_RETRY_ATTEMPTS) {
             attemptState.done = true;
             ures.resume();
             if (scheduleUpstreamRetry(attempt, `status_${ures.statusCode || 0}`)) return;
@@ -5837,6 +5898,16 @@ function createServer() {
                 }
                 let evt = null;
                 try { evt = JSON.parse(payload); } catch {}
+                const failure = evt?.response?.error || evt?.error || evt;
+                if (onPrimaryCompleted && !responseCommitted && ["response.failed", "error", "response.incomplete"].includes(evt?.type) && contextOverflowError(failure)) {
+                  if (requestMeta.isCompaction || retryOverflow(failure, attempt)) {
+                    streamFinished = attemptState.done = true;
+                    attemptBuffer.length = 0;
+                    if (requestMeta.isCompaction) serveCompactFallback("context_overflow");
+                    ures.destroy();
+                    return;
+                  }
+                }
                 const imageFailure = ["response.failed", "error", "response.incomplete"].includes(evt?.type) &&
                   /\bimage position upload failed\b/i.test(evt.response?.error?.message || evt.error?.message || evt.message || "");
                 if (onPrimaryCompleted && !responseCommitted && !downstreamClosed && imageFailure) {
@@ -6152,6 +6223,12 @@ function createServer() {
             upstreamFinished = true;
             const raw = Buffer.concat(rc);
             let output = raw;
+            if (inspectFailure && !responseCommitted && !contextOverflowError(raw.toString("utf8"))) {
+              if (scheduleUpstreamRetry(attempt, "status_" + ures.statusCode)) {
+                upstreamFinished = false;
+                return;
+              }
+            }
 
             if (String(ures.headers["content-type"] || "").includes("application/json") && raw.length) {
               try {
@@ -6222,81 +6299,19 @@ function createServer() {
             }
 
             if ((ures.statusCode || 200) >= 400 && !responseCommitted && requestMeta.prepared?.body) {
-              if (requestMeta.isCompaction) {
-                const recoveryText = requestMeta.recoverySummary || buildCompactionRecoverySummary(requestMeta.prepared.body);
-                const respId = `resp_compaction_fallback_${Date.now()}`;
-                const fallbackObj = {
-                  id: respId,
-                  status: "completed",
-                  output: [{
-                    id: `msg_compaction_fallback_${Date.now()}`,
-                    type: "message",
-                    role: "assistant",
-                    status: "completed",
-                    content: [{ type: "output_text", text: recoveryText, annotations: [] }]
-                  }],
-                  usage: { input_tokens: 100, output_tokens: 200, total_tokens: 300 }
-                };
-                if (requestMeta.checkpointPath) {
-                  updateCheckpointSummary(requestMeta.checkpointPath, recoveryText, fallbackObj.usage);
-                }
-                const fallbackData = Buffer.from(JSON.stringify(fallbackObj));
-                res.writeHead(200, {
-                  "content-type": "application/json",
-                  "content-length": String(fallbackData.length),
-                  "connection": "close"
-                });
-                res.end(fallbackData);
-                diag(`COMPACTION fallback summary served after upstream error status=${ures.statusCode || 0}`);
-                return;
+              if (requestMeta.isCompaction) return serveCompactFallback(ures.statusCode);
+              let error = raw.toString("utf8");
+              try { const parsed = JSON.parse(error); error = parsed.error || parsed; } catch {}
+              if (contextOverflowError(error) && retryOverflow(error, attempt)) return;
+            }
+            if (res.headersSent) {
+              if (!res.writableEnded && !res.destroyed) {
+                res.end(activeHeartbeatTranslator.event({ type: "response.failed", response: {
+                  id: activeHeartbeatTranslator.transportResponseId, status: "failed",
+                  error: { code: "server_error", message: "Unexpected HTTP response after stream start: " + ures.statusCode }
+                } }));
               }
-              const errBody = raw.toString("utf8");
-              if (/exceed_context_size_error|exceeds the available context size/i.test(errBody)) {
-                let errPromptTokens = 0;
-                let errNCtx = 0;
-                try {
-                  const errJson = JSON.parse(errBody);
-                  errPromptTokens = Number(errJson?.error?.n_prompt_tokens || 0) || 0;
-                  errNCtx = Number(errJson?.error?.n_ctx || 0) || 0;
-                } catch {}
-                if (errNCtx > 0) MODEL_CONTEXT_STATE.nCtx = errNCtx;
-                if (errPromptTokens > 0 && requestMeta.requestChars > 0) {
-                  calibrateTokensFromActual(requestMeta.requestChars, errPromptTokens);
-                }
-                const recoveryState = requestMeta.overflowRecovery || (requestMeta.overflowRecovery = { attempts: 0 });
-                if (recoveryState.attempts < MAX_EMERGENCY_OVERFLOW_RETRIES) {
-                  recoveryState.attempts++;
-                  const pBody = requestMeta.prepared.body;
-                  const resPrune = emergencyPruneForOverflow(pBody, recoveryState.attempts, errPromptTokens, errNCtx || effectiveNCtx());
-                  if (resPrune.afterLen > 0 && resPrune.afterLen < resPrune.beforeLen) {
-                    requestMeta.requestChars = estimateRequestChars(pBody);
-                    diag(`EMERGENCY_OVERFLOW_RECOVERY round=${recoveryState.attempts}/${MAX_EMERGENCY_OVERFLOW_RETRIES} pruned=${resPrune.pruned} removed=${resPrune.removed} dropped_chars=${resPrune.beforeLen - resPrune.afterLen} actual_tokens=${errPromptTokens} n_ctx=${errNCtx || effectiveNCtx()}`);
-                    sanitizeSurrogates(pBody);
-                    outbound = Buffer.from(JSON.stringify(pBody));
-                    headers["content-length"] = String(outbound.length);
-                    startUpstreamAttempt(attempt + 1);
-                    return;
-                  }
-                }
-                const wantsSse = String(req.headers.accept || "").includes("text/event-stream") || /"stream"\s*:\s*true/i.test(outbound.toString("utf8", 0, 500));
-                if (wantsSse && !SELFTEST_MODE && !res.headersSent && !res.destroyed) {
-                  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", "connection": "close" });
-                  const errId = `msg_ctx_${Date.now()}`;
-                  const respId = `resp_ctx_${Date.now()}`;
-                  const errMsg = `⚠️ [Контекст модели переполнен]: Запрос (${errPromptTokens || "?"} токенов) превышает окно контекста модели (${errNCtx || effectiveNCtx()} токенов) даже после аварийного сжатия. Запустите /compact или начните новую сессию.`;
-                  const sseEvents = [
-                    `data: ${JSON.stringify({ type: "response.created", response: { id: respId, status: "in_progress", output: [] } })}\n\n`,
-                    `data: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { id: errId, type: "message", status: "in_progress", role: "assistant", content: [] } })}\n\n`,
-                    `data: ${JSON.stringify({ type: "response.output_text.delta", item_id: errId, output_index: 0, content_index: 0, delta: errMsg })}\n\n`,
-                    `data: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { id: errId, type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: errMsg, annotations: [] }] } })}\n\n`,
-                    `data: ${JSON.stringify({ type: "response.completed", response: { id: respId, status: "completed", output: [{ id: errId, type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: errMsg, annotations: [] }] }], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } })}\n\n`,
-                    `data: [DONE]\n\n`
-                  ];
-                  for (const e of sseEvents) res.write(e);
-                  res.end();
-                  return;
-                }
-              }
+              return;
             }
 
             const rh = copyHeaders(ures.headers);
@@ -8311,6 +8326,19 @@ ${concreteNextAction}`;
       const r2 = emergencyPruneForOverflow(overflowBody, 2, 130000, 120064);
       if (r2.pruned !== 2 || r2.afterLen >= r2.beforeLen) {
         throw new Error("emergencyPruneForOverflow round 2 failed");
+      }
+
+      const user = { type: "message", role: "user", content: "x".repeat(5000) };
+      const recent = { type: "function_call_output", call_id: "new", output: "y".repeat(5000) };
+      const history = { input: [user, { type: "custom_tool_call", call_id: "old" },
+        { type: "custom_tool_call_output", call_id: "old", output: "done" },
+        { type: "function_call", call_id: "new" }, recent] };
+      if (emergencyPruneForOverflow(history, 3).removed !== 2 || history.input[1].call_id !== "new") {
+        throw new Error("overflow recovery split a tool pair");
+      }
+      if (emergencyPruneForOverflow(history, 4).pruned !== 1 || !recent.output.includes("output shortened") ||
+          history.input[0] !== user || user.content.length !== 5000) {
+        throw new Error("overflow recovery failed to isolate oversized tool output");
       }
 
       if (safeSlice("abc📧def", 0, 4) !== "abc" || safeSlice("abc📧def", 0, 5) !== "abc📧") {

@@ -140,12 +140,12 @@ For the 262K Strata setup, use `--usable-context 262144` with a server reporting
 
 ```text
 llama.cpp n_ctx:      262144
-advertised to Codex:  275942
-effective percent:        95
+advertised to Codex:  284940
+effective percent:        92
 Codex effective:      262144
 ```
 
-The auto-compaction threshold stays below the effective limit to leave room for reasoning and the response.
+Auto-compaction defaults to 97% of usable context (254,279 tokens here). Codex 0.177.1 caps the threshold at 90% of the advertised window, so the installer uses 92% for the effective window. Use `--auto-compact` for a lower threshold if large tool results regularly exceed the remaining 3%. Overflow recovery may shorten tool output. A single oversized user request can still fail.
 
 ## Qwen profile
 

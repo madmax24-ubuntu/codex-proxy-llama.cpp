@@ -50,7 +50,7 @@ class InstallerTests(unittest.TestCase):
             root = Path(temp) / "codex-home"
             settings = self.settings(root)
             files = install.write_install(settings, False, False)
-            self.assertEqual(len(files), 13)
+            self.assertEqual(len(files), 14)
             self.assertTrue((root / "proxy.js").exists())
             for name in ("local_skill_catalog.js", "project_journal.js", "skill_registry.js"):
                 self.assertTrue((root / name).is_file())
@@ -70,6 +70,29 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("tool_search_always_defer_mcp_tools = false", config)
             install.write_install(settings, True, False)
             self.assertTrue(list(root.glob("config.toml.backup-*")))
+
+    def test_compaction_threshold(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = install.parser().parse_args([
+                "--skip-probe", "--non-interactive", "--codex-home", temp, "--model", "offline-model",
+                "--context-window", "262144", "--usable-context", "262000", "--proxy-port", "18181",
+            ])
+            settings = install.build_settings(args)
+            self.assertEqual(settings.auto_compact, 254140)
+            install.write_install(settings, False, False)
+            for size in (262000, 32768, 120064, 262144):
+                if size != 262000:
+                    subprocess.run(["node", str(root / "set_context_size.js"), str(size)], check=True, capture_output=True)
+                model = json.loads((root / "model_catalog.json").read_text("utf8"))["models"][0]
+                window = model["context_window"]
+                limit = size * 97 // 100
+                self.assertEqual(window * model["effective_context_window_percent"] // 100, size)
+                self.assertEqual(model["auto_compact_token_limit"], limit)
+                self.assertLessEqual(limit, window * 90 // 100)
+                config = (root / "config.toml").read_text("utf8")
+                self.assertIn(f"model_context_window = {window}", config)
+                self.assertIn(f"model_auto_compact_token_limit = {limit}", config)
 
     def test_offline_settings(self):
         with tempfile.TemporaryDirectory() as temp:

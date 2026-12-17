@@ -389,7 +389,7 @@ def backup(path: Path) -> Path:
 
 def write_install(settings: Settings, force: bool, dry_run: bool) -> list[Path]:
     source_proxy = Path(__file__).resolve().with_name("proxy.js")
-    proxy_modules = ("local_skill_catalog.js", "project_journal.js", "skill_registry.js")
+    proxy_modules = ("local_skill_catalog.js", "project_journal.js", "skill_registry.js", "set_context_size.js")
     source_mcp_supervisor = Path(__file__).resolve().with_name("mcp_supervisor.js")
     source_watchdog = Path(__file__).resolve().with_name("proxy_watchdog.ps1")
     if not source_proxy.exists():
@@ -461,10 +461,9 @@ def build_settings(args: argparse.Namespace) -> Settings:
         if profile not in {"qwen", "generic"}:
             raise ValueError("profile must be qwen or generic")
     levels, effort, thinking_mode, budgets = profile_defaults(profile)
-    response_reserve = min(max(2048, usable // 8), max(8192, budgets.get(effort, 0) + 1024))
-    auto_compact = args.auto_compact or max(1024, usable - response_reserve)
-    if auto_compact >= usable:
-        raise ValueError("auto-compaction threshold must be lower than usable context")
+    auto_compact = usable * 97 // 100 if args.auto_compact is None else args.auto_compact
+    if not 0 < auto_compact < usable:
+        raise ValueError("auto-compaction threshold must be positive and lower than usable context")
     port = args.proxy_port if args.proxy_port else available_port(args.proxy_host, 8181)
     codex_home = Path(args.codex_home).expanduser().resolve()
     display_name = args.display_name or f"{model_id} via llama.cpp"
@@ -486,7 +485,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--proxy-port", type=int)
     result.add_argument("--context-window", type=int)
     result.add_argument("--usable-context", type=int)
-    result.add_argument("--effective-percent", type=int, default=95, choices=range(50, 101), metavar="50..100")
+    result.add_argument("--effective-percent", type=int, default=92, choices=range(50, 101), metavar="50..100")
     result.add_argument("--auto-compact", type=int)
     result.add_argument("--profile", choices=["auto", "qwen", "generic"], default="auto")
     result.add_argument("--language", default="")
