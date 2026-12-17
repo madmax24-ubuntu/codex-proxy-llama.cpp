@@ -50,9 +50,9 @@ class InstallerTests(unittest.TestCase):
             root = Path(temp) / "codex-home"
             settings = self.settings(root)
             files = install.write_install(settings, False, False)
-            self.assertEqual(len(files), 14)
+            self.assertEqual(len(files), 15)
             self.assertTrue((root / "proxy.js").exists())
-            for name in ("local_skill_catalog.js", "project_journal.js", "skill_registry.js"):
+            for name in ("local_skill_catalog.js", "project_journal.js", "technical_lessons.js", "skill_registry.js"):
                 self.assertTrue((root / name).is_file())
             completed = subprocess.run(
                 ["node", str(root / "proxy.js"), "--selftest"],

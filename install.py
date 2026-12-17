@@ -389,7 +389,7 @@ def backup(path: Path) -> Path:
 
 def write_install(settings: Settings, force: bool, dry_run: bool) -> list[Path]:
     source_proxy = Path(__file__).resolve().with_name("proxy.js")
-    proxy_modules = ("local_skill_catalog.js", "project_journal.js", "skill_registry.js", "set_context_size.js")
+    proxy_modules = ("local_skill_catalog.js", "project_journal.js", "technical_lessons.js", "skill_registry.js", "set_context_size.js")
     source_mcp_supervisor = Path(__file__).resolve().with_name("mcp_supervisor.js")
     source_watchdog = Path(__file__).resolve().with_name("proxy_watchdog.ps1")
     if not source_proxy.exists():

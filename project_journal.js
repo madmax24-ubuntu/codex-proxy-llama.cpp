@@ -31,7 +31,9 @@ class ProjectJournal {
       const file = path.join(this.directory, `${key}.json`);
       if (fs.statSync(file).size > 192 * 1024) return [];
       const { version, records } = JSON.parse(fs.readFileSync(file, "utf8"));
-      return version === 1 && Array.isArray(records) ? records.slice(0, MAX_RECORDS) : [];
+      if (version !== 1 || !Array.isArray(records)) return [];
+      const stamp = fs.statSync(file).mtimeMs;
+      return records.slice(0, MAX_RECORDS).map(record => ({ ...record, verifiedAt: record.verifiedAt || stamp }));
     } catch {
       return [];
     }
@@ -45,7 +47,7 @@ class ProjectJournal {
       const existing = this.read(key);
       if (!record.evidence?.includes("CHECKED_TESTS=PASS")) return false;
       const { id, task, work, evidence, files } = record;
-      const records = [{ id, task, work, evidence, files }, ...existing.filter(item => item.id !== id)].slice(0, MAX_RECORDS);
+      const records = [{ id, task, work, evidence, files, verifiedAt: Date.now() }, ...existing.filter(item => item.id !== id)].slice(0, MAX_RECORDS);
       fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
       fs.writeFileSync(temporary, JSON.stringify({ version: 1, records }), { encoding: "utf8", mode: 0o600 });
       fs.renameSync(temporary, file);
@@ -56,14 +58,17 @@ class ProjectJournal {
     }
   }
 
-  hint(key, anchor, task, tokens) {
+  hint(key, anchor, task, tokens, excluded = []) {
     if (!key || !anchor || !task) return "";
-    const pin = digest(`${key}\n${anchor}`);
+    const pin = excluded.join(":") + digest(`${key}\n${anchor}`);
     if (this.pinned.has(pin)) return this.pinned.get(pin);
     const query = new Set(tokens(task));
-    const found = this.read(key).filter(record => record.evidence?.includes("CHECKED_TESTS=PASS")).map(record => ({
+    const now = Date.now();
+    const found = this.read(key).filter(record => !excluded.includes(record.id) && record.evidence?.includes("CHECKED_TESTS=PASS") &&
+      record.verifiedAt <= now && now - record.verifiedAt < 180 * 86400000).map(record => ({
       record,
-      relevance: tokens(`${record.task} ${(record.files || []).join(" ")}`).filter(word => query.has(word)).length
+      relevance: tokens(`${record.task} ${(record.files || []).join(" ")}`).filter(word => query.has(word)).length *
+        Math.pow(0.5, (now - record.verifiedAt) / (60 * 86400000))
     })).filter(entry => entry.relevance > 0).sort((a, b) => b.relevance - a.relevance).slice(0, 2);
     const block = found.map(({ record }) => [
       `Prior task: ${record.task}`,

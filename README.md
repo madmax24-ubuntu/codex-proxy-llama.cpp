@@ -13,14 +13,16 @@ Suppose you ask the agent to fix a freeze, then add “keep the current UI and d
 | Capability | How it helps |
 | --- | --- |
 | **Task guidance** | Recognizes common English and Russian requests, follow-ups, and some typos. It preserves your text and adds short hints locally, with no extra model call. |
-| **Planning and verification** | Tracks requested outcomes and checks tool history for edits, commits, and test results. If the model stops at a progress update, the harness can prompt it to continue unfinished work. |
+| **Planning and verification** | Tracks brief requirements (`R1..Rn`), domain quality evidence (visual, audio, motion, performance), required MCP tools, and test/build/commit proofs. Prevents premature completion when implementations or checks are missing. |
+| **Technical lesson learning** | Classifies tool, patch, schema, build, and test failures (`technical_lessons.js`), injects pre-retry diagnostics (`[CHECK DIAGNOSTIC]`), and records verified fixes and relapses in `technical-lessons.json` with 90-day retention and 30-day decay. |
+| **Feedback-driven adaptation** | Learns from user rejection and confirmation signals per workspace (`memory/feedback/`), demoting rejected solutions from memory/lessons and requiring extra before/after comparison on disputed areas. |
 | **Clarifying questions** | Prioritizes a native question card when you ask to decide first or a consequential choice remains open. After your answer, execution can resume with the original constraints. |
 | **Native edits** | Translates `apply_patch` into a structured function and restores the native Codex call, keeping edits visible in the IDE diff view. |
 | **MCP tools** | Exposes namespaced tools as plain functions for llama.cpp and maps calls back to the right server. The optional supervisor restarts failed MCP processes and restores the tool catalog. |
 | **Skills and utilities** | Helps the model locate installed skills and command-line tools. Remote skill discovery is opt-in. |
-| **Independent review** | A Codex subagent can check a change against your requirements while the main agent retains responsibility for the result. |
-| **Long tasks** | Checkpoints preserve the goal, plan, constraints, recent evidence, and next step. The harness keeps full local checkpoints and can recover a working summary if compaction is cut short. |
-| **Project memory** | Reuses relevant, verified work across sessions in the same workspace. Bounded retrieval, deduplication, and redaction limit what goes into the next prompt. |
+| **Independent review** | A Codex subagent can check a change against your requirements while the main agent retains responsibility for the result. Guides `wait_agent`/`close_agent` parameter usage and preserves reviewer audit notes across compaction. |
+| **Long tasks** | Checkpoints preserve the goal, plan, constraints, recent evidence, and next step. `--checkpoint-search` traverses parent-linked checkpoints up to 32 hops with thread/task/workspace isolation, and fast hybrid/instant compaction avoids full KV-cache re-eval. |
+| **Project memory** | Reuses relevant, verified work across sessions in the same workspace with 180-day TTL and 60-day half-life decay. Bounded retrieval, deduplication, rejection filtering, and redaction limit what goes into the next prompt. |
 | **Recovery** | Detects repeated failing calls, suggests a different approach, and retries eligible connection failures. Malformed tool calls can be retried through the structured interface. |
 | **Vision and prompt reuse** | Passes images to compatible models, folds large inline payloads, and keeps tool schemas stable to improve prompt cache reuse. |
 | **Model controls** | Calculates usable context from the server limit, reserves response space, and adapts reasoning levels to advertised capabilities. Qwen and generic profiles are available. |
@@ -295,9 +297,22 @@ node set_context_size.js --status
 | `CODEX_MEMORY_BACKEND` | `json` or optional built-in `sqlite` storage | `json` |
 | `CODEX_MEMORY_MAX_ITEMS` | Maximum retrieved entries per request | `3` |
 | `CODEX_MEMORY_MAX_CHARS` | Maximum injected memory characters | `1200` |
+| `CODEX_TECHNICAL_LEARNING` | Enable technical failure/fix lesson learning (`technical_lessons.js`) | `1` |
+| `CODEX_FEEDBACK_LEARNING` | Enable workspace user feedback learning (`memory/feedback/`) | `1` |
+| `CODEX_COMPACT_MODE` | Compaction mode: `hybrid` (compact extract), `instant` (0ms), or `full` | `hybrid` |
+| `CODEX_COMPACT_KV_CACHE_PRESERVE` | Preserve prompt prefix and template kwargs during compaction | `1` |
 | `CODEX_PROXY_DIAG` | Diagnostic log path | `./proxy.log` |
 
 See the generated `env.cmd` or `env.sh` for the complete selected profile.
+
+## What's new in v2.0.0
+
+- **Technical Lesson Book (`technical_lessons.js`):** Automatically classifies failures across `apply_patch`, MCP schemas, dependencies, syntax, types, assertions, and builds (`python`, `node`, `cargo`, `dotnet`, `go`), injects `[CHECK DIAGNOSTIC]` hints before retries, and stores verified fixes and relapses in `technical-lessons.json` (90-day retention, 30-day half-life decay).
+- **Outcome & Acceptance Audit (`DELIVERY AUDIT`):** Tracks multi-part brief requirements (`R1..Rn`), domain quality evidence (visual, sound, motion, performance), and required MCP tools across turns and compactions (`OUTCOME CHECKS`), blocking inspection-only or unverified completion claims.
+- **User Feedback Learning (`projectFeedback`):** Persists workspace rejection/confirmation signals in `memory/feedback/<key>.json`, demoting rejected entries in `MemoryStore`, `ProjectJournal`, and `LessonBook` while enforcing extra comparison on disputed areas.
+- **Time-Decayed Memory & Journal:** Adds 180-day TTL and 60-day half-life decay to `MemoryStore` and `ProjectJournal` (`verifiedAt`), with rejection filtering.
+- **Parent-Linked Checkpoint Search & Strict Proof Tracking:** `--checkpoint-search` now traverses up to 32 parent checkpoints with thread/task/workspace isolation; `completionProof` tracks `check-id`, `unresolved-tests`/`unresolved-build`, `probeOnly` commands, and structured `toolStatus` JSON outputs, while preserving `REVIEW NOTE` across compaction.
+- **Subagent Lifecycle & Installer:** Adds `agent_id` parameter guidance for `wait_agent`/`wait`/`close_agent`, milestone review triggers, and installs `technical_lessons.js` automatically via `install.py`.
 
 ## Security
 

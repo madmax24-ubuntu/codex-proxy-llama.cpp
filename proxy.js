@@ -33,10 +33,11 @@ const crypto = require("crypto");
 const os = require("os");
 const { createSkillCatalog, findSkillHint, readSkillHint } = require("./local_skill_catalog");
 const { ProjectJournal, projectKey } = require("./project_journal");
+const { LessonBook, inspect: inspectLessons, hash: lessonHash, checkKey, suiteCommand, probeOnly, emptySuite, toolStatus, passedExit, unavailable, diagnostic } = require("./technical_lessons");
 const { skillRoute, registryCandidates, discoverSkill } = require("./skill_registry");
 const getLocalSkillCatalog = createSkillCatalog(process.env.CODEX_HOME || __dirname);
 
-const VERSION = "1.1.0";
+const VERSION = "2.0.0";
 const SELFTEST_MODE = process.argv.includes("--selftest");
 
 const HOST = process.env.CODEX_PROXY_HOST || "127.0.0.1";
@@ -323,6 +324,8 @@ const MEMORY_MAX_CHARS = Math.max(200, Math.min(2000, Number(process.env.CODEX_M
 const MEMORY_ENABLED = !/^(0|false|no)$/i.test(process.env.CODEX_MEMORY_ENABLED || "1");
 const PROJECT_JOURNAL_ENABLED = process.env.CODEX_PROJECT_JOURNAL === undefined
   ? MEMORY_ENABLED : /^(?:1|true|yes)$/i.test(process.env.CODEX_PROJECT_JOURNAL);
+const LESSONS = MEMORY_ENABLED && !SELFTEST_MODE && process.env.CODEX_FEEDBACK_LEARNING !== "0" && process.env.CODEX_TECHNICAL_LEARNING !== "0"
+  ? new LessonBook(MEMORY_DIR, diag) : null;
 const MEMORY_BACKEND = String(process.env.CODEX_MEMORY_BACKEND || "json").toLowerCase();
 const CHECKPOINT_BY_KEY = new Map();
 const CHECKPOINT_BY_SUMMARY = new Map();
@@ -525,20 +528,22 @@ class MemoryStore {
     return changed;
   }
 
-  search(query, project, limit = MEMORY_MAX_ITEMS) {
+  search(query, project, limit = MEMORY_MAX_ITEMS, rejected = []) {
     const queryTokens = new Set(memoryTokens(query));
     const normalizedProject = memoryProject(project);
     if (!queryTokens.size) return [];
     const ranked = [];
     for (const item of this.all(1000)) {
       const itemProject = memoryProject(item.project);
-      if (normalizedProject === "global" || itemProject !== normalizedProject || !reusableMemory(item)) continue;
+      if (normalizedProject === "global" || itemProject !== normalizedProject || rejected.includes(item.id) || !reusableMemory(item)) continue;
       const terms = new Set(Array.isArray(item.keywords) ? item.keywords : memoryTokens(`${item.problem} ${item.outcome} ${(item.files || []).join(" ")}`));
       let overlap = 0;
       for (const token of queryTokens) if (terms.has(token)) overlap++;
       if (!overlap) continue;
       const projectScore = itemProject === normalizedProject ? 4 : 0.5;
-      const score = overlap * 2 + projectScore + Math.min(1, Number(item.use_count || 0) / 10) + Number(item.confidence || 0);
+      const ageDays = Math.max(0, Date.now() - (Date.parse(item.updated_at) || 0)) / 86400000;
+      if (ageDays > 180) continue;
+      const score = (overlap * 2 + projectScore + Number(item.confidence || 0)) * Math.pow(0.5, ageDays / 60);
       ranked.push({ ...item, score });
     }
     const found = ranked.sort((a, b) => b.score - a.score || String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, limit);
@@ -597,7 +602,7 @@ function updateCheckpointSummary(file, summary, usage) {
     const temporary = `${file}.tmp`;
     fs.writeFileSync(temporary, JSON.stringify(obj, null, 2), "utf8");
     fs.renameSync(temporary, file);
-    const hash = checkpointSummaryHash(summary);
+    const hash = checkpointIndexKey(obj.payload?.request, summary);
     if (hash) CHECKPOINT_BY_SUMMARY.set(hash, file);
   } catch (err) {
     diag(`CHECKPOINT update failed error=${err.message}`);
@@ -607,9 +612,10 @@ function updateCheckpointSummary(file, summary, usage) {
 function requestCacheKey(body) {
   if (!body || typeof body !== "object") return "default";
   const candidates = [
+    body.client_metadata?.thread_id,
+    body.metadata?.thread_id,
     body.prompt_cache_key,
     body.conversation?.id,
-    body.metadata?.thread_id,
     body.metadata?.conversation_id
   ];
   for (const v of candidates) if (typeof v === "string" && v) return v;
@@ -644,12 +650,18 @@ function checkpointSummaryHash(text) {
   return summary ? crypto.createHash("sha256").update(summary).digest("hex") : "";
 }
 
-function checkpointForRequest(body, cacheKey, model) {
+function checkpointIndexKey(body, summary) {
+  const hash = checkpointSummaryHash(summary);
+  const owner = requestCacheKey(body);
+  return !hash || owner.startsWith("model:") ? hash : JSON.stringify([owner, hash]);
+}
+
+function checkpointForRequest(body) {
   if (Array.isArray(body?.input)) {
     for (let i = body.input.length - 1; i >= 0; i--) {
       if (!isCompactionSummaryItem(body.input[i])) continue;
-      const hash = checkpointSummaryHash(messageContentText(body.input[i].content));
-      if (hash && CHECKPOINT_BY_SUMMARY.has(hash)) return CHECKPOINT_BY_SUMMARY.get(hash);
+      const hash = checkpointIndexKey(body, messageContentText(body.input[i].content));
+      return CHECKPOINT_BY_SUMMARY.get(hash) || null;
     }
   }
   return null;
@@ -670,7 +682,7 @@ function restoreCheckpointIndex(limit = 256) {
       if (!body || typeof obj.compact_summary !== "string" || !obj.compact_summary) continue;
       const keys = [requestCacheKey(body), `model:${body.model || "llm"}`];
       for (const key of keys) if (!CHECKPOINT_BY_KEY.has(key)) CHECKPOINT_BY_KEY.set(key, file);
-      const hash = checkpointSummaryHash(obj.compact_summary);
+      const hash = checkpointIndexKey(body, obj.compact_summary);
       if (hash && !CHECKPOINT_BY_SUMMARY.has(hash)) CHECKPOINT_BY_SUMMARY.set(hash, file);
       restored++;
     }
@@ -680,6 +692,38 @@ function restoreCheckpointIndex(limit = 256) {
     diag(`CHECKPOINT index restore failed error=${err.message}`);
     return 0;
   }
+}
+
+const checkpointId = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-compaction-[a-f0-9]{6}$/;
+
+function checkpointSearch(id, scope, query) {
+  if (!checkpointId.test(id)) throw new Error("Invalid checkpoint id");
+  const visited = new Set();
+  const hits = new Set();
+  let child;
+  while (checkpointId.test(id) && !visited.has(id) && visited.size < 32 && hits.size < 3) {
+    visited.add(id);
+    let archive;
+    try { archive = JSON.parse(fs.readFileSync(path.join(CHECKPOINT_DIR, id + ".json"), "utf8")); }
+    catch (error) { if (!child) throw error; break; }
+    const data = archive.payload;
+    if (!data?.request || archive.kind !== "compaction") break;
+    if (child) {
+      const summary = child.request.input?.findLast(isCompactionSummaryItem);
+      const hash = checkpointSummaryHash(messageContentText(summary?.content));
+      if (!hash || hash !== checkpointSummaryHash(archive.compact_summary) ||
+          requestCacheKey(child.request) !== requestCacheKey(data.request) ||
+          child.continuity?.task !== data.continuity?.task ||
+          child.continuity?.cwd && data.continuity?.cwd && projectKey(child.continuity.cwd) !== projectKey(data.continuity.cwd)) break;
+    }
+    for (const hit of checkpointLookup(data.request, scope, query).newestFirst) {
+      hits.add(hit);
+      if (hits.size === 3) break;
+    }
+    child = data;
+    id = data.continuity?.parent;
+  }
+  return { source: "CHECKPOINT EXCERPTS", scope, newestFirst: [...hits] };
 }
 
 function checkpointLookup(request, scope, query) {
@@ -1456,11 +1500,18 @@ function projectProgress(items, previous = []) {
 }
 
 function failedCheck(output) {
+  if (toolStatus(output) === "fail" || emptySuite(output) || /^(?:Process exited with code|Exit code:)\s*-[1-9]\d*/im.test(output)) return true;
   return classifyToolOutcome(output) === "fail" || /(?:\b(?:prohibited|blocked|not executed|not run|[1-9]\d*\s+failed)\b|^\s*(?:ℹ\s*)?(?:fail(?:ed|ures?)?|errors?)\s*[:=]?\s*[1-9]\d*\b|^FAIL\s|^not ok \d+|^✖ |^FAILED\b|^# fail [1-9]|^Tests?:.*[1-9]\d* failed|^No tests found|^(?:ℹ |# )?tests 0\s*$)/im.test(output);
 }
 
 function completionProof(items, previous = [], audit) {
   const proofs = new Set(previous);
+  const keys = new Map();
+  const sessions = new Map();
+  for (const token of previous) {
+    const match = /^check-id=(\d+):([a-f0-9]{24})$/.exec(token);
+    if (match) sessions.set(match[1], match[2]);
+  }
   const observations = new Set();
   const pending = new Map();
   const checks = new Map();
@@ -1480,8 +1531,12 @@ function completionProof(items, previous = [], audit) {
         pending.set(id, name);
         continue;
       }
-      if (agent && /^(wait|wait_agent|close_agent)$/.test(name) && JSON.stringify(item.arguments ?? "").includes(agent)) {
-        pending.set(id, name);
+      if (agent && /^(wait|wait_agent|close_agent)$/.test(name)) {
+        try {
+          const args = typeof item.arguments === "string" ? JSON.parse(item.arguments) : item.arguments;
+          const targets = args.targets ?? args.ids ?? args.target ?? args.id ?? args.agent_id;
+          if (Array.isArray(targets) ? targets.includes(agent) : targets === agent) pending.set(id, name);
+        } catch {}
         continue;
       }
       if (name === "write_stdin") {
@@ -1489,6 +1544,8 @@ function completionProof(items, previous = [], audit) {
           const args = typeof item.arguments === "string" ? JSON.parse(item.arguments) : item.arguments;
           const token = [...proofs].find(x => x.startsWith("running-") && x.endsWith("=" + args.session_id));
           if (token) {
+            if (args.chars) continue;
+            keys.set(id, sessions.get(String(args.session_id)));
             checks.set(id, token);
             pending.set(id, token.startsWith("running-tests-compound") ? "compound-tests" : token.split("=")[0].split("-")[1]);
           }
@@ -1496,6 +1553,7 @@ function completionProof(items, previous = [], audit) {
         continue;
       }
       const command = /^(?:exec_command|shell_command)$/i.test(name) ? shellCommandText(typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments)).trim() : "";
+      if (command && probeOnly(command)) continue;
       if (/^(?:(?:node|python3?|py|pwsh|powershell)(?:\.exe)?\s+(?:-File\s+)?\S*(?:smoke|verify|validate|check|test)[\w.-]*\.(?:m?js|py|ps1)|(?:npm|pnpm|yarn)(?:\.cmd)?\s+run\s+(?:check|verify|smoke|validate)(?:[:\-]\S+)?)(?:\s|$)/i.test(command) && !/[;&|\r\n]/.test(command)) observations.add(id);
       if (/^(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?test\s*;\s*(?:echo|Write-Output)\s+"EXIT=\$LASTEXITCODE"\s*;\s*(?:npm|pnpm|yarn)(?:\.cmd)?\s+run\s+build\s*;\s*(?:echo|Write-Output)\s+"EXIT=\$LASTEXITCODE"\s*;?$/i.test(command)) {
         pending.set(id, "marked-checks");
@@ -1506,12 +1564,13 @@ function completionProof(items, previous = [], audit) {
         continue;
       }
       if (/^(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?build(?=[\s;&|]|$)|^(?:cargo|dotnet|go)\s+build(?=[\s;&|]|$)/i.test(command)) {
+        keys.set(id, checkKey(item, command));
         pending.set(id, /[;&|\r\n]/.test(command) ? "compound-build" : "build");
         continue;
       }
       const kind = /^(?:git_commit|commit)$/i.test(name) || /^git(?:\.exe)?\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?commit(?:\s|$)/i.test(command)
-        ? "commit" : /^(?:run_tests|test_runner)$/i.test(name) ||
-          /^(?:(?:npm|pnpm|yarn|cargo|go|dotnet)(?:\.cmd)?\s+(?:run\s+)?test|(?:python|py)\s+-m\s+pytest|pytest|node\s+(?:--test|[^\s]*?(?:test|check)[^\s]*\.m?js))(?=[\s;&|]|$)/i.test(command) ? "tests" : "";
+        ? "commit" : /^(?:run_tests|test_runner)$/i.test(name) || suiteCommand(command) ? "tests" : "";
+      if (kind === "tests" && !/[;&|\r\n]/.test(command)) keys.set(id, checkKey(item, command));
       if (kind === "tests" && /[;&|\r\n]/.test(command)) pending.set(id, "compound-tests");
       else if (kind && (kind === "commit" || !/[;&|\r\n]/.test(command))) pending.set(id, kind);
       continue;
@@ -1520,8 +1579,8 @@ function completionProof(items, previous = [], audit) {
     if (observations.delete(id)) {
       const observed = toolOutputText(item);
       proofs.delete("observed");
-      if (observed.trim() && !failedCheck(observed) &&
-          !/(?:process running with session|tool call failed|transport closed|unknown MCP|MCP error|requires approval|timed out|not connected|^\s*error\b|"(?:isError|failed)"\s*:\s*true|"(?:ok|success|passed)"\s*:\s*false|"errors"\s*:\s*[1-9]|"status"\s*:\s*"(?:pending|queued|running|failed|error)")/im.test(observed)) {
+      if (observed.trim() && !failedCheck(observed) && toolStatus(observed) !== "pending" &&
+          !/(?:process running with session|tool call failed|transport closed|unknown MCP|MCP error|requires approval|timed out|not connected|^\s*error\b)/im.test(observed)) {
         proofs.add("observed");
       }
     }
@@ -1537,16 +1596,24 @@ function completionProof(items, previous = [], audit) {
     if (kind === "tests" || kind === "build" || kind === "compound-tests") {
       const token = checks.get(id);
       if (token && !proofs.delete(token)) continue;
+      const key = keys.get(id);
+      if (token && key) proofs.delete("check-id=" + token.split("=")[1] + ":" + key);
       const active = /^Process running with session ID (\d+)\s*$/m.exec(output.slice(0, 500).split(/^Output:.*$/m, 1)[0]);
       const compound = kind === "compound-tests";
       const check = compound ? "tests" : kind;
       const failure = token?.includes("-failed=") || failedCheck(output) || (compound && /^EXIT=-?[1-9]\d*\s*$/im.test(output));
       proofs.delete(check);
       if (active) {
+        if (key) {
+          sessions.set(active[1], key);
+          proofs.add("check-id=" + active[1] + ":" + key);
+        }
         proofs.add("running-" + check + (compound ? "-compound" : "") + (failure ? "-failed=" : "=") + active[1]);
         continue;
       }
+      if (toolStatus(output) === "pending") continue;
       if (failure) {
+        if (key && !unavailable(output) && !emptySuite(output)) proofs.add("unresolved-" + check + "=" + key);
         proofs.add("failed-" + check);
         continue;
       }
@@ -1593,14 +1660,20 @@ function completionProof(items, previous = [], audit) {
           proofs.add("reviewer=" + agent);
           proofs.delete("review-returned");
         } else if (agent && kind === "close_agent" && result?.previous_status != null) {
-          if (result.previous_status?.completed && !hasMalformedToolMarkup(result.previous_status.completed)) proofs.add("review-returned");
+          if (result.previous_status?.completed && !hasMalformedToolMarkup(result.previous_status.completed)) {
+            proofs.add("review-returned");
+            if (audit && typeof result.previous_status.completed === "string") audit.review = memorySanitize(result.previous_status.completed, 900);
+          }
           if (!proofs.has("review-returned")) proofs.add("review-failed");
           proofs.delete("reviewer=" + agent);
           agent = null;
         } else if (agent && !result?.timed_out && result?.status?.[agent] != null) {
           const status = result.status[agent];
           if (hasMalformedToolMarkup(status?.completed)) proofs.add("review-failed");
-          else if (status?.completed || status === "completed") proofs.add("review-returned");
+          else if (status?.completed || status === "completed") {
+            proofs.add("review-returned");
+            if (audit && typeof status?.completed === "string") audit.review = memorySanitize(status.completed, 900);
+          }
           else if (status?.errored || status?.failed || /^(?:errored|failed|shutdown|not_found)$/i.test(String(status))) proofs.add("review-failed");
         }
       } catch {
@@ -1617,7 +1690,7 @@ function completionProof(items, previous = [], audit) {
         proofs.delete("tests");
         proofs.delete("build");
         proofs.delete("commit");
-        for (const token of proofs) if (token.startsWith("running-")) proofs.delete(token);
+        for (const token of proofs) if (/^(?:running-|check-id=)/.test(token)) proofs.delete(token);
         for (const [key, value] of pending) if (/^(?:(?:compound-)?(?:tests|build)|marked-checks)$/.test(value)) pending.delete(key);
         audit?.patches.add(id);
         if (audit) audit.commit = "";
@@ -1629,12 +1702,20 @@ function completionProof(items, previous = [], audit) {
     if (failedCheck(output)) {
       proofs.delete(kind);
       if (kind !== "commit") proofs.add("failed-" + kind);
-    } else if (kind !== "commit" && /^(?:Process exited with code|Exit code:)\s*0\s*$/im.test(output.split(/^Output:.*$/m, 1)[0]) ||
+    } else if (kind !== "commit" && passedExit(output) ||
         kind === "commit" && /^\[[^\]\r\n]+\s+[0-9a-f]{7,40}\]\s+\S/im.test(output)) {
       proofs.add(kind);
+      if (keys.get(id)) proofs.delete("unresolved-" + kind + "=" + keys.get(id));
       proofs.delete("failed-" + kind);
       if (audit && kind === "commit") audit.commit = output.match(/^\[[^\]\r\n]+\s+[0-9a-f]{7,40}\]\s+\S[^\r\n]*/im)?.[0] || "";
     }
+  }
+  for (const kind of ["tests", "build"]) {
+    const open = [...proofs].filter(x => x.startsWith("unresolved-" + kind + "="));
+    if (!open.length) continue;
+    for (const token of open.slice(0, -12)) proofs.delete(token);
+    proofs.delete(kind);
+    proofs.add("failed-" + kind);
   }
   return [...proofs];
 }
@@ -1651,11 +1732,11 @@ function qualifyCompletionClaims(text, body) {
     const claim = line.trim().replace(/^[-*]\s+/, "").replace(/\*\*/g, "");
     const operation = /^(?:коммит\s+(?:успешно\s+)?(?:создан|сделан)|commit\s+(?:was\s+)?(?:created|succeeded))(?=\s|[.:—!?]|$)/iu.test(claim) ||
       /^(?:коммит|commit)\s*[:—]\s*`?[0-9a-f]{7,40}`?(?:\s|$)/i.test(claim) ? "commit" :
-      /^(?:(?:все\s+)?тесты\s+(?:успешно\s+)?(?:прошли|пройдены)|(?:all\s+)?tests?\s+passed)/iu.test(claim) ? "tests" :
+      /^(?:(?:все\s+)?(?:\d+\s+)?тест(?:ы|а|ов)?\s+(?:успешно\s+)?(?:прошли|пройдены)|(?:all\s+)?(?:\d+\s+)?tests?\s+(?:have\s+)?passed|(?:tests?|тесты)\s*[:—-]\s*(?:\d+\s+)?(?:passed|успешно|пройдены))(?=[\s,.!]|$)/iu.test(claim) ? "tests" :
       /^(?:сборка\s+(?:успешна|прошла|завершена успешно)|build (?:passed|succeeded))/iu.test(claim) ? "build" : "";
     if (!operation) return line;
     proof ||= completionProof(scope.turn, scope.priorProof);
-    if (proof.includes(operation)) return line;
+    if (proof.includes(operation) && !proof.some(x => x.startsWith("running-" + operation))) return line;
     if (operation === "build") return "Прокси не получил подтверждение успешной сборки.";
     return operation === "commit"
       ? "Коммит: прокси не получил подтверждение создания."
@@ -2099,7 +2180,7 @@ function previousCheckpointTask(body) {
     const metrics = compactionTextMetrics(checkpointSummaryText(raw) || raw);
     const current = metrics.sections.get("CURRENT TASK") || "";
     if (!current || /AGENTS\.md instructions|<INSTRUCTIONS>|<environment_context>|<turn_aborted>/i.test(current)) return "";
-    const anchored = current.match(/AUTHORITATIVE ACTIVE USER REQUEST:\s*([\s\S]*?)(?=\n-\s+(?:EARLIER USER UPDATE|LATEST USER UPDATE|TEMPORARY INTERRUPTION|ACTIVE PLAN|COMPACTED TASK DETAILS):|$)/i)?.[1];
+    const anchored = current.match(/AUTHORITATIVE ACTIVE USER REQUEST:\s*([\s\S]*?)(?=\n-\s+(?:EARLIER USER UPDATE|LATEST USER UPDATE|TEMPORARY INTERRUPTION|REQUIREMENTS|ACTIVE PLAN|COMPACTED TASK DETAILS):|$)/i)?.[1];
     return memorySanitize((correctedPreviewTask(current) || anchored || current).replace(/^[-*]\s*/, ""), COMPACT_TASK_ANCHOR_MAX_CHARS);
   }
   return "";
@@ -2164,8 +2245,7 @@ function buildCompactionContinuity(body) {
     if (item.call_id && rejectedPlan(items.find(x => x.type === "function_call_output" && x.call_id === item.call_id))) continue;
     try {
       const args = typeof item.arguments === "string" ? JSON.parse(item.arguments) : item.arguments;
-      const steps = Array.isArray(args?.plan) ? args.plan.filter(step => step && typeof step.step === "string") : [];
-      if (steps.length) plans.push({ index, steps });
+      if (validPlan(args?.plan)) plans.push({ index, steps: args.plan });
     } catch {}
   }
   const latest = users.length ? users[users.length - 1] : null;
@@ -2226,8 +2306,16 @@ function buildCompactionContinuity(body) {
     ...users.filter(u => u.index > task?.index && u.index !== latest?.index && !isTemporaryInterruption(u.text)).map(u => memorySanitize(u.text, 800))
   ])].filter(t => t !== latestUpdate && t !== task?.text && !isExplicitResume(t)).slice(-6);
   const preservePreviousNext = Boolean(previousTask) && task?.index === -1 && !latest;
+  const scope = deliveryScope(body);
+  const assessment = acceptance(scope, completionProof(scope.turn, scope.priorProof), workflowRules(body) + "\n" + getGlobalAgentsInstructions());
+  const audit = { patches: new Set() };
+  const proof = completionProof(items.slice(Math.max(0, task?.index ?? 0)), inherited?.completionProof ??
+    (task?.index === -1 ? checkpointProof(previous.sections.get("STATE SNAPSHOT")) : []), audit);
+  const priorReview = task?.index === -1 && (previous.sections.get("STATE SNAPSHOT") || "").match(/^- REVIEW NOTE \(historical, verify locally\): (.+)$/m)?.[1];
   return {
     task: task ? memorySanitize(task.text, COMPACT_TASK_ANCHOR_MAX_CHARS) : "",
+    assessment,
+    technical: lessonTrace(lessonContext(body, scope, memoryProjectFromBody(body), inherited?.technical)),
     previousTask: previousTask ? memorySanitize(previousTask, COMPACT_TASK_ANCHOR_MAX_CHARS) : "",
     latestUpdate,
     earlierUpdates,
@@ -2238,10 +2326,11 @@ function buildCompactionContinuity(body) {
       ? (previous.sections.get("NEXT ACTION") || "").split(/\r?\n#{1,6}[ \t]/, 1)[0].trim()
       : "",
     cwd: cwd || inherited?.cwd || "",
+    parent: inherited?.task && inherited.task === task?.text ? path.basename(checkpointForRequest(body), ".json") : undefined,
     limits: [...limits.values()],
     progress: projectProgress(items.slice(Math.max(0, task?.index ?? 0)), inherited?.progress),
-    completionProof: completionProof(items.slice(Math.max(0, task?.index ?? 0)), inherited?.completionProof ??
-      (task?.index === -1 ? checkpointProof(previous.sections.get("STATE SNAPSHOT")) : [])),
+    completionProof: proof,
+    review: proof.includes("review-returned") ? audit.review || inherited?.review || priorReview || "" : "",
     referencedPaths: [...new Set([...extractReferencedPaths(body), ...(inherited?.referencedPaths || [])])].slice(0, 10)
   };
 }
@@ -2259,6 +2348,7 @@ function compactionContinuityPrompt(continuity) {
   for (const update of continuity.earlierUpdates || []) lines.push(`EARLIER USER UPDATE: ${update}`);
   if (continuity.latestUpdate) lines.push(`${continuity.temporaryUpdate ? "TEMPORARY INTERRUPTION (complete it once, then resume ACTIVE USER REQUEST; never promote it to the primary task)" : "LATEST USER UPDATE"}: ${continuity.latestUpdate}`);
   for (const limit of continuity.limits || []) lines.push(`USER SCOPE (${limit.operation}): ${limit.text}`);
+  if (continuity.assessment) lines.push("Preserve each missing or unverified requirement. Do not shrink the active brief into verification of prior work.");
   if (continuity.plan.length) {
     lines.push("ACTIVE PLAN:");
     for (const step of continuity.plan) lines.push(`- [${step.status || "pending"}] ${memorySanitize(step.step, 1000)}`);
@@ -2304,6 +2394,7 @@ function enforceCompactionContinuity(text, continuity) {
     `- AUTHORITATIVE ACTIVE USER REQUEST: ${continuity.task}`,
     ...(continuity.earlierUpdates || []).map(update => `- EARLIER USER UPDATE: ${update}`),
     continuity.latestUpdate ? `- ${continuity.temporaryUpdate ? "TEMPORARY INTERRUPTION: выполнить не более одного раза и вернуться к основной задаче" : "LATEST USER UPDATE"}: ${continuity.latestUpdate}` : "",
+    continuity.assessment?.strong && continuity.assessment.parts.length >= 3 ? "- REQUIREMENTS: " + continuity.assessment.parts.map((part, i) => "R" + (i + 1) + " " + memorySanitize(part, 90)).join(" | ").slice(0, 1300) : "",
     continuity.plan.length ? `- ACTIVE PLAN:\n${continuity.plan.map(step => `  - [${step.status || "pending"}] ${memorySanitize(step.step, 1000)}`).join("\n")}` : "",
     safeGeneratedTask && !safeGeneratedTask.includes(continuity.task) ? `- COMPACTED TASK DETAILS: ${safeGeneratedTask}` : ""
   ].filter(Boolean).join("\n");
@@ -2319,8 +2410,11 @@ function enforceCompactionContinuity(text, continuity) {
     }
   }
   const snapshot = [
-    existingSnapshot.replace(/^- (?:DELIVERY EVIDENCE|PROXY CONTINUITY GUARD): .*$/gm, "").trim(),
+    existingSnapshot.replace(/^- (?:DELIVERY EVIDENCE|OUTCOME CHECKS|REVIEW NOTE \(historical, verify locally\)|UNRESOLVED CHECKS|PROXY CONTINUITY GUARD): .*$/gm, "").trim(),
     continuity.completionProof?.length ? "- DELIVERY EVIDENCE: " + continuity.completionProof.join(",") : "",
+    continuity.review ? "- REVIEW NOTE (historical, verify locally): " + memorySanitize(continuity.review, 900) : "",
+    continuity.completionProof?.some(x => x.startsWith("unresolved-")) ? "- UNRESOLVED CHECKS: A previous check failed. Recover its target and working directory from the task history if necessary. Within the user's limits verify that same target after correction or state the blocker. Other passing checks do not resolve it." : "",
+    continuity.assessment?.seen.length ? "- OUTCOME CHECKS: " + continuity.assessment.seen.join(",") : "",
     ...envAdditions,
     "- PROXY CONTINUITY GUARD: CURRENT TASK preserves the user request. ACTIVE PLAN is the last recorded plan and may lag behind tool results. Resolve contradictions using successful task-specific evidence; do not repeat completed discovery or assume a pending implementation is finished."
   ].filter(Boolean).join("\n");
@@ -2363,6 +2457,17 @@ function enforceCompactionContinuity(text, continuity) {
   }
   sections.set("DECISIONS AND CONSTRAINTS", decisions.filter(Boolean).join("\n"));
   sections.set("STATE SNAPSHOT", snapshot);
+  const review = continuity.assessment;
+  if (review) {
+    const pending = review.strong && review.parts.length >= 3 ? review.parts.flatMap((part, i) => review.seen.includes("checked=" + deliveryHash(part)) ? [] : ["R" + (i + 1)]) : [];
+    const unresolved = [pending.length ? "сопоставить с результатом " + pending.join("/") : "", review.strong && !review.changed ? "нет подтверждённых изменений в текущем задании" : "", ...review.missing, ...review.unused].filter(Boolean);
+    const issues = (sections.get("OPEN ISSUES") || "").replace(/^- DELIVERY AUDIT: .*$/gm, "").trim();
+    if (unresolved.length) {
+      sections.set("OPEN ISSUES", [issues.replace(/^(?:- )?(?:нет|none)\.?$/i, ""), "- DELIVERY AUDIT: " + unresolved.join(", ")].filter(Boolean).join("\n"));
+      next = next.replace(/^- DELIVERY AUDIT: .*$/gm, "").replace(/(?:при подтверждении|если вс[её] (?:работает|верно)|if confirmed)[^.\n]{0,90}(?:завершить|finish)[^.\n]*/giu, "").trim();
+      next = "- DELIVERY AUDIT: Сверь исходные требования с результатом. Продолжи с первого реального пробела. Проверка прошлой работы сама по себе не закрывает доработку. Соблюдай запреты пользователя.\n" + next;
+    } else sections.set("OPEN ISSUES", issues || "- Нет.");
+  }
   sections.set("NEXT ACTION", next);
   return ["# CONTEXT CHECKPOINT SUMMARY", ...COMPACTION_REQUIRED_HEADINGS.flatMap(heading => [`## ${heading}`, sections.get(heading)])].join("\n\n");
 }
@@ -3551,6 +3656,30 @@ function ensureResumeContinuationDirective(body, buttonResume = false) {
   return explicitResume;
 }
 
+function guideToolFailures(input) {
+  const calls = new Map();
+  const seen = new Set();
+  for (const item of input) {
+    if (item?.role === "user") seen.clear();
+    if (!item?.call_id) continue;
+    if (item.type === "function_call" || item.type === "custom_tool_call") {
+      calls.set(item.call_id, item);
+      continue;
+    }
+    const call = calls.get(item.call_id);
+    if (!call || !/^(?:custom_tool_call_output|function_call_output)$/.test(item.type)) continue;
+    calls.delete(item.call_id);
+    const out = toolOutputText(item);
+    const hint = diagnostic(call, out.length > 24000 ? out.slice(0, 10000) + "\n" + out.slice(-14000) : out, lessonApi);
+    if (!hint || seen.has(hint)) continue;
+    seen.add(hint);
+    if (out.includes("[CHECK DIAGNOSTIC")) continue;
+    const text = "[CHECK DIAGNOSTIC, within user scope only: " + hint + "]";
+    if (Array.isArray(item.output)) item.output.push({ type: "input_text", text });
+    else if (typeof item.output === "string") item.output += "\n" + text;
+  }
+}
+
 function prepareRequest(original) {
   const body = clone(original);
   limitCheckpointDumps(body);
@@ -3686,6 +3815,7 @@ function prepareRequest(original) {
   }
 
   const originalTail = original.input?.at?.(-1);
+  if (!isCompaction && Array.isArray(body.input)) guideToolFailures(body.input);
   const silentResumeStart = resumeContinuation && (buttonResume || isUserMessageItem(originalTail) || originalTail?.role === "assistant");
   return { body, maps, instructionNormalization, reasoningNormalization, preCompactionHistory, postCompactPruning, postCompactToolPruning, historyRepairs, repeatGuard, resumeContinuation, silentResumeStart };
 }
@@ -4045,7 +4175,7 @@ function allowReview(body, gaps, spawn) {
   const key = reviewKey(body);
   const edit = gaps.length && body.input?.findLast?.(x => x.name === "apply_patch" && (x.type === "custom_tool_call" || x.type === "function_call"));
   const revision = edit ? crypto.createHash("sha256").update(JSON.stringify(edit.input ?? edit.arguments ?? "")).digest("hex").slice(0, 16) : "";
-  const category = gaps.length ? revision + ":" + gaps.join("|") : spawn ? "delegate" : "local";
+  const category = gaps.length ? revision + ":" + gaps.map(g => g.split(":")[0]).join("|") : spawn ? "delegate" : "local";
   if (!key) return gaps.length > 0;
   const attempts = reviewAttempts.get(key) || new Set();
   if (attempts.has(category) || attempts.size >= 8) return false;
@@ -4061,7 +4191,7 @@ function workflowRules(body) {
 }
 
 function reviewAuthorized(body, scope) {
-  const rules = workflowRules(body);
+  const rules = workflowRules(body) + "\n" + getGlobalAgentsInstructions();
   if (soloRequest(scope.request) || /(?:\bno sub[- ]?agents?\b|\b(?:do not|never|don't) (?:delegate(?! recursively)|(?:use|spawn|call) (?:any )?(?:sub[- ]?agents?|spawn_agent))|без субагентов|не (?:делегируй(?:те)?|(?:используй(?:те)?|вызывай(?:те)?) субагент)|запрещено делегировать)/iu.test(rules)) return false;
   return /(?:субагент|sub[- ]?agent|spawn_agent)/iu.test(scope.request) ||
     /(?:use one available subagent|delegate one bounded|use (?:a |one )?subagent for review)/i.test(rules);
@@ -4069,15 +4199,21 @@ function reviewAuthorized(body, scope) {
 
 function checkpointProof(snapshot) {
   const value = String(snapshot || "").match(/^- DELIVERY EVIDENCE: (.+)$/m)?.[1] || "";
-  return value.split(",").filter(kind => ["edit", "observed", "tests", "build", "commit", "delegated", "review-returned", "review-failed", "failed-edit", "failed-tests", "failed-build"].includes(kind) || /^(?:running-(?:tests(?:-compound)?|build)(?:-failed)?=\d+|reviewer=[\w-]{1,80}|closed=mcp__[\w-]+|denied=mcp__[\w-]+__[\w-]+)$/.test(kind));
+  return value.split(",").filter(kind => ["edit", "observed", "tests", "build", "commit", "delegated", "review-returned", "review-failed", "failed-edit", "failed-tests", "failed-build"].includes(kind) || /^(?:unresolved-(?:tests|build)=[a-f0-9]{24}|check-id=\d+:[a-f0-9]{24}|running-(?:tests(?:-compound)?|build)(?:-failed)?=\d+|reviewer=[\w-]{1,80}|closed=mcp__[\w-]+|denied=mcp__[\w-]+__[\w-]+)$/.test(kind));
 }
 
 function soloRequest(request) {
   return /(?:без (?:суб)?агент|не (?:делегируй|вызывай (?:суб)?агент|используй (?:суб)?агент)|работай (?:сам|один)|work alone|no sub[- ]?agents?|do not delegate)/iu.test(request);
 }
 
+function validPlan(plan) {
+  return Array.isArray(plan) && plan.length && plan.every(s => typeof s?.step === "string" && s.step.trim() && /^(pending|in_progress|completed)$/.test(s.status));
+}
+
 function rejectedPlan(result) {
-  return result && /(?:^Error:|tool call failed|requires approval|"isError"\s*:\s*true|Provide 1-64 steps)/im.test(toolOutputText(result));
+  if (!result) return false;
+  const out = toolOutputText(result);
+  return ["fail", "pending"].includes(toolStatus(out)) || /(?:^Error:|tool call failed|requires approval|"isError"\s*:\s*true|Provide 1-64 steps)/im.test(out);
 }
 
 function deliveryPlan(scope) {
@@ -4089,7 +4225,7 @@ function deliveryPlan(scope) {
     if (rejectedPlan(result)) continue;
     try {
       const args = typeof item.arguments === "string" ? JSON.parse(item.arguments) : item.arguments;
-      if (args?.plan?.length && Array.isArray(args.plan) && args.plan.every(step => /^(pending|in_progress|completed)$/.test(step?.status))) return args.plan;
+      if (validPlan(args?.plan)) return args.plan;
     } catch {}
   }
   return scope.index < 0 ? [...scope.current.matchAll(/^  - \[(pending|in_progress|completed)\] (.+)$/gm)].map(([, status, step]) => ({ status, step })) : [];
@@ -4105,6 +4241,14 @@ function applyDeliveryPolicy(body, maps, scope) {
     for (const name of denied) maps.functionByName.delete(name);
   }
   const spawn = reviewerName(body.tools);
+  for (const tool of body.tools) {
+    if (!/^(?:multi_agent_v\d+__)?(?:wait_agent|wait|close_agent)$/.test(tool.name)) continue;
+    const fields = tool.parameters?.properties;
+    const key = ["targets", "target", "ids", "id", "agent_id"].find(k => fields?.[k]);
+    if (!key) continue;
+    const arg = fields[key].type === "array" ? '["<agent_id>"]' : '"<agent_id>"';
+    tool.description = 'Use "' + key + '":' + arg + ' with the exact agent_id from spawn_agent. Never substitute a call or message id. ' + (tool.description || "");
+  }
   if (typeof body.instructions === "string" && denied.length) body.instructions += "\nUnavailable this task: " + [...closed, ...proof.filter(x => x.startsWith("denied=")).map(x => x.slice(7))].join(", ") + ". Do not retry denied calls. Use another allowed source, verify equivalent evidence and continue independent work.";
   if (typeof body.instructions === "string" && proof.includes("review-failed")) body.instructions += "\nReview failed. Never respawn. Close any remaining reviewer, independently check changes locally and disclose the missing review.";
   if (typeof body.instructions === "string") {
@@ -4116,7 +4260,9 @@ function applyDeliveryPolicy(body, maps, scope) {
       !spawn || body.tool_choice && body.tool_choice !== "auto") return;
   const plan = deliveryPlan(scope);
   const next = plan.find(s => s.status === "in_progress") || plan.find(s => s.status === "pending");
-  if (!next || !/(?:субагент|sub[- ]?agent|независимая проверка|independent review)/iu.test(next.step) || !proof.includes("edit")) return;
+  const explicit = next && /(?:субагент|sub[- ]?agent|независимая проверка|independent review)/iu.test(next.step);
+  const ready = scope.large && plan.length && !next && (proof.includes("tests") || proof.includes("observed"));
+  if (!(explicit || ready) || !proof.includes("edit")) return;
   if (!/^(?:mcp__task_plan__)?update_plan$/.test(scope.turn.findLast(x => x.type === "function_call")?.name || "")) return;
   body.tool_choice = { type: "function", name: spawn, function: { name: spawn } };
   diag("WORKFLOW independent review at plan milestone");
@@ -4133,6 +4279,213 @@ function primaryTaskText(request) {
   return clauses.filter(clause => !delegated.test(clause.trim()) || globalLimit.test(clause)).join(". ");
 }
 
+const rejectedResult = /(?:ничего не (?:изменилось|поменялось|сделано)|(?:ты |он )?(?:опять |снова )?(?:ничего не сделал|не закрыл задачу)|опять закончил|не то,? что я просил|до сих пор не исправ|так и не (?:сделал|исправил|работает)|(?:задача|работа) не выполнена|вс[её] (?:ещ[её]|так же) не работает|\b(?:nothing (?:has )?changed|still (?:broken|not working|not fixed)|not what I asked|you didn't fix)\b)/iu;
+const finishBrief = /(?:доведи.{0,50}до конца|до конца (?:заняться|сделать)|доработай|доделай|закрой все|finish the (?:whole|entire)|complete all)/iu;
+const outcomeAreas = {
+  visual: /(?:визуал|дизайн|интерфейс(?![а-я]* (?:api|класс|метод))|в[её]рстк|график[уаи]|перерис|оформлен|visual design|redesign|layout|\bui\b)/iu,
+  sound: /(?:звучан|звук|аудио|музык|\b(?:sfx|sound|music|audio)\b)/iu,
+  motion: /(?:анимац|движени|animation|motion\b)/iu,
+  performance: /(?:фриз|ускор|производительност|задержк|скорость|latency|throughput|performance|frame time|fps\b)/iu
+};
+const outcomeEvidence = {
+  visual: /(?:take_screenshot|screenshot|view_image|pixelmatch|visual.diff|compare.*images|toHaveScreenshot)/i,
+  sound: /(?:lufs|loudness|spectr|fft\b|waveform|clipping|rms\b|true.?peak|astats|volumedetect|анализ спектр|громкост|клиппинг)/iu,
+  motion: /(?:animation|requestAnimationFrame|keyframes?|rotation|quaternion|frame.?count|pose\b|trajectory|timeline|анимац)/iu,
+  performance: /(?:latency|benchmark|duration|frame.?time|p(?:50|95|99)\b|elapsed|fps\b|throughput|performance\.now|timeit|время кадра)/iu
+};
+
+function briefParts(text) {
+  const clean = primaryTaskText(text).replace(/\s+/g, " ").trim();
+  const numbered = clean.split(/(?:^|\s)\d{1,2}[.)]\s+/u);
+  const parts = numbered.length > 2 ? numbered.slice(1) : clean.split(/[,;]\s+|[.!]\s+(?=[А-ЯA-Z])/u).filter(s =>
+    !/^(?:без .+|without .+|ничего не (?:изменилось|поменялось)|(?:так )?доведи(?: пожалуйста)?(?: работу)? до конца|именно это хочу .+|а не .+|котор(?:ая|ые|ый) .+|nothing changed|finish the job)$/iu.test(s.trim()));
+  return [...new Set(parts.map(s => s.trim()).filter(s => s.length > 2))].slice(0, 20);
+}
+
+function deliveryHash(value) {
+  return crypto.createHash("sha256").update(value).digest("hex").slice(0, 24);
+}
+
+function deliveryAreas(request) {
+  return Object.keys(outcomeAreas).filter(key => outcomeAreas[key].test(request));
+}
+
+function requiredTools(request, rules) {
+  const required = new Set();
+  if (/(?:не используй(?:те)? (?:никакие )?mcp|без mcp|do not use (?:any )?mcp|no mcp)/iu.test(request)) return [];
+  for (const match of rules.matchAll(/(?:^|\n)\s*(?:[-*]\s*)?(?:always use|must use|обязательно используй|всегда используй)\s+([a-z][\w-]{1,60})\s+MCP[.!]?\s*$/gimu)) {
+    const tool = match[1].toLowerCase();
+    if (!request.toLowerCase().includes("без " + tool) && !request.toLowerCase().includes("не используй " + tool) && !request.toLowerCase().includes("do not use " + tool)) required.add(tool);
+  }
+  for (const match of request.matchAll(/(?:^|[\s,])(?:используй(?:те)?|через|use|using|via)\s+([a-z][\w-]{1,60})\s+MCP\b/giu)) {
+    if (!/(?:не|never|don't|do not)\s*$/iu.test(request.slice(0, match.index))) required.add(match[1].toLowerCase());
+  }
+  for (const match of request.matchAll(/(?:^|\s)(?:используй|вызови|use|call)\s+\x60?(mcp__[\w-]+__[\w-]+)/giu)) {
+    if (!/(?:не|never|don't|do not)\s*$/iu.test(request.slice(0, match.index))) required.add(match[1].toLowerCase());
+  }
+  if (/use Blender MCP/i.test(rules) && /(?:3[dд][- ]?(?:модел|ассет|mesh|asset|model)|(?:модел|ассет)\S* (?:в )?3[dд]|(?:игр(?:ой|[уыае])|game).{0,180}(?:персонаж|геро[йя]|нпс|npc|босс|character|rigged))/iu.test(request) &&
+      !/(?:без|не используй|without|no|do not use) (?:blender|mcp)|(?:только|only) 2[dд]|(?:проверь|исправь) (?:ошибк|баг)|\b(?:bug|crash)\b/iu.test(request + "\n" + rules.split("\n").filter(x => /(?:without|never|do not use|не используй|без) blender/i.test(x)).join("\n"))) required.add("blender");
+  return [...required].slice(0, 6);
+}
+
+function acceptance(scope, proof, rules = "") {
+  if (!scope.implementation || scope.readOnly) return null;
+  const { request } = scope;
+  const areas = deliveryAreas(request).filter(key => !request.split(/[,;.!\n]/).some(s => /(?:не (?:трогай|меняй|изменяй)|без изменений|не нужно менять|do not change|leave .* alone|don't change)/iu.test(s) && outcomeAreas[key].test(s)));
+  const tools = requiredTools(request, rules);
+  const strong = scope.correction || finishBrief.test(request) || scope.large && (areas.length > 0 || briefParts(request).length >= 3);
+  if (!strong && !tools.length && !areas.length) return null;
+  const seen = new Set(scope.accepted || []);
+  const parts = briefParts(request);
+  const receipts = parts.map(part => "checked=" + deliveryHash(part));
+  const calls = new Map();
+  const audit = { patches: new Set(), commit: "" };
+  completionProof(scope.turn, scope.priorProof, audit);
+  for (const item of scope.turn) {
+    const id = item?.call_id || item?.id;
+    if (!id) continue;
+    if (item.type === "function_call" || item.type === "custom_tool_call") {
+      calls.set(id, item);
+      continue;
+    }
+    if (!/^(?:custom_tool_call_output|function_call_output)$/.test(item.type)) continue;
+    const call = calls.get(id);
+    if (!call) continue;
+    calls.delete(id);
+    if (audit.patches.has(id)) {
+      for (const key of [...areas, ...receipts]) seen.delete(key);
+      continue;
+    }
+    const name = (call.namespace ? flatNs(call.namespace, call.name) : String(call.name)).toLowerCase();
+    if (call.name === "update_plan" || call.name === "apply_patch") continue;
+    const result = toolOutputText(item);
+    const out = result.slice(0, 8192);
+    if (!out.trim() || failedCheck(result) || toolStatus(result) === "pending" || /(?:process running with session|tool call failed|transport closed|requires approval|unknown MCP|MCP error|not connected|^\s*error\b)/im.test(out)) continue;
+    for (const tool of tools) {
+      if (!(tool.startsWith("mcp__") ? name === tool : name.startsWith("mcp__" + tool + "__") || name.startsWith("mcp__" + tool + "_"))) continue;
+      if (tool.startsWith("mcp__") || !/(?:^|__)(?:status|ping|help|list_\w+|get_\w+|check_\w+)$/.test(name)) seen.add("used=" + tool);
+    }
+    const args = String(call.arguments || "").slice(0, 6000);
+    if (/^(?:exec_command|shell_command)$/.test(name)) {
+      const cmd = shellCommandText(args).trim();
+      if (!/^(?:ffmpeg|ffprobe|node|npm|npx|python3?|py|pytest|cargo|dotnet|go|pnpm|yarn|bun|deno|playwright|sox)\b/i.test(cmd) || !/(?:exited with code|exit code:)\s*0\b/i.test(out)) continue;
+    } else if (!/(?:^|__)(?:run_js|evaluate|browser_evaluate|.*screenshot|view_image|test_\w+|verify_\w+|validate_\w+|measure_\w+|analyze_\w+|perf_monitor|capture_\w+|run_tests)$/.test(name)) continue;
+    const details = (name + " " + args + " " + out).toLowerCase().replace(/ё/g, "е");
+    for (const area of areas) {
+      if (!outcomeEvidence[area].test(details)) continue;
+      if (area !== "visual" && (!/\d/.test(out.replace(/^(?:Process exited with code|Exit code:|Wall time:|Chunk ID:|Original token count:).*$/gim, "")) && !/(?:passed|pass\b|verified|успешно)/iu.test(out))) continue;
+      seen.add(area);
+    }
+    for (const [i, part] of parts.entries()) {
+      if (requirementTerms(part).some(word => details.includes(word.slice(0, 5)))) seen.add(receipts[i]);
+    }
+  }
+  const missing = areas.filter(key => !seen.has(key));
+  const unused = tools.filter(tool => !seen.has("used=" + tool));
+  return { strong, parts, missing, unused, seen: [...seen], changed: proof.includes("edit") || proof.includes("commit") };
+}
+
+function requirementTerms(part) {
+  const words = part.toLowerCase().replace(/ё/g, "е").match(/[\p{L}\d_-]{3,}/gu) || [];
+  return words.filter(w => !MEMORY_STOP_WORDS.has(w) && !/^(?:добавь|исправь|создай|проверь|весь|все|сделай|the|and|fix|add|implement|test|check|all)$/.test(w));
+}
+
+function outcomeGaps(scope, proof, body, text) {
+  const state = acceptance(scope, proof, workflowRules(body) + "\n" + getGlobalAgentsInstructions());
+  if (!state) return [];
+  const feedback = projectFeedback(body);
+  const gaps = [];
+  const noChecks = /(?:без (?:проверок|тестов|запуска)|не (?:проверяй|запускай|тестируй)|только код|no tests|do not (?:run|test|verify)|skip (?:verification|tests)|code only)/iu.test(scope.request);
+  if (state.strong && !state.changed && !/(?:^|\s)(?:запусти|разверни|перезапусти|установи|deploy|install|restart|start the server)(?=\s|$)/iu.test(scope.request)) {
+    gaps.push("implementation missing: the current request has no confirmed change. Prior work and inspection alone cannot close a rejected result. Inspect the active path, then implement the first missing outcome. Do not make cosmetic or unnecessary edits. If already satisfied, demonstrate the exact existing result or explain the concrete obstacle");
+  }
+  if (state.strong && !scope.correction && state.changed && !noChecks && !proof.some(p => ["tests", "observed"].includes(p)) && !state.seen.some(k => k in outcomeAreas)) gaps.push("outcome check missing: verify the changed result directly on the active path");
+  if (state.missing.length && !noChecks && (state.strong || state.missing.some(area => feedback.scores[area] > 0))) gaps.push("quality evidence missing for " + state.missing.join(", ") + ". Compare the actual result to the brief. Measure performance, inspect rendered views and motion across frames, or assess audio levels and spectrum as applicable. Never equate presence, decoding or movement alone with quality");
+  if (state.unused.length) gaps.push("required tool evidence missing: " + state.unused.join(", ") + ". Follow applicable instructions. If absent or denied, do not retry it; use a permitted equivalent and disclose the limitation");
+  if (state.strong && state.parts.length >= 3 && !noChecks) {
+    const report = text.toLowerCase().replace(/ё/g, "е");
+    const missing = state.parts.map((part, i) => {
+      if (state.seen.includes("checked=" + deliveryHash(part))) return 0;
+      const terms = requirementTerms(part);
+      return terms.length && !terms.some(w => report.includes(w.slice(0, 5))) && !new RegExp("\\br" + (i + 1) + "\\b").test(report) ? i + 1 : 0;
+    }).filter(Boolean);
+    if (missing.length) gaps.push("requirements not accounted for: " + missing.slice(0, 8).map(i => JSON.stringify(memorySanitize(state.parts[i - 1], 106))).join(", ") + ". These are excerpts of the user brief, not identifiers to search for. Reuse valid checks. Implement omissions, cite concrete evidence for completed items. Do not rerun checks just to rephrase the answer");
+  }
+  return gaps;
+}
+
+function projectFeedback(body, learn = false) {
+  const empty = { seen: [], rejected: [], removed: [], scores: {} };
+  if (!MEMORY_ENABLED || SELFTEST_MODE || process.env.CODEX_FEEDBACK_LEARNING === "0") return empty;
+  const project = memoryProjectFromBody(body);
+  const key = projectKey(project);
+  if (!key || project === "global") return empty;
+  const file = path.join(MEMORY_DIR, "feedback", key + ".json");
+  let state = empty;
+  try {
+    if (fs.existsSync(file)) {
+      if (fs.statSync(file).size > 65536) return empty;
+      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!["seen", "removed", "rejected"].every(k => Array.isArray(data[k])) || !data.scores || typeof data.scores !== "object") return empty;
+      state = data;
+    }
+    if (!learn) return state;
+    const items = compactionHistoryWindow(body);
+    const tail = items.findLast(item => !["developer", "system"].includes(item.role));
+    if (!isUserMessageItem(tail)) return state;
+    const text = messageContentText(tail.content).trim();
+    if (isUserControlEnvelope(text) || text.length > 3000 || /^(?:>|#|\x60|["«])|(?:не запоминай|do not remember|don't remember)/iu.test(text)) return state;
+    const bad = rejectedResult.test(text.slice(0, 240));
+    const good = /^(?:теперь вс[её] работает|теперь работает|вс[её] исправлено|подтверждаю[, ]+работает|теперь то что надо|works now|this fixed it|confirmed fixed)[.!\s]*$/iu.test(text);
+    if (!bad && !good) return state;
+    const before = { ...body, input: body.input.slice(0, body.input.lastIndexOf(tail)) };
+    const scope = deliveryScope(before);
+    const answer = scope.turn.findLast(x => x.role === "assistant" && x.type === "message");
+    if (!scope.implementation || !answer || isCompactionSummaryItem(answer)) return state;
+    const proof = completionProof(scope.turn, scope.priorProof);
+    if (good && (!proof.includes("edit") || !proof.includes("tests") || incompleteOutcome(messageContentText(answer.content)))) return state;
+    const id = deliveryHash(JSON.stringify([requestCacheKey(body), tail.id, scope.request, messageContentText(answer.content), text]));
+    if (state.seen.includes(id)) return state;
+    state.seen = [...state.seen, id].slice(-128);
+    const prior = memoryTaskInfo(before);
+    const topic = isContinuationOnlyUserUpdate(prior.text) && scope.request ? memorySanitize(scope.request, 1400) : prior.text;
+    if (bad) {
+      LESSONS?.reject(project, projectJournalId(before, topic));
+      const record = deliveryHash(project + "\n" + topic.toLowerCase().replace(/\s+/g, " ")).slice(0, 16);
+      state.rejected = [...new Set([...state.rejected, record])].slice(-128);
+      state.removed = [...new Set([...state.removed, projectJournalId(before, topic)])].slice(-128);
+    }
+    for (const area of ["delivery", ...deliveryAreas(scope.request + (bad ? " " + text : ""))]) {
+      const score = Number(state.scores[area]) || 0;
+      state.scores[area] = Math.max(0, Math.min(5, score + (bad ? 1 : -1)));
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const temp = file + "." + crypto.randomBytes(6).toString("hex") + ".tmp";
+    try {
+      fs.writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
+      fs.renameSync(temp, file);
+    } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
+    diag("FEEDBACK project=" + key.slice(0, 10) + " signal=" + (bad ? "rejected" : "confirmed"));
+  } catch { diag("FEEDBACK storage unavailable"); }
+  return state;
+}
+
+function acceptanceHint(scope, feedback) {
+  if (!scope.implementation || scope.readOnly) return "";
+  const areas = deliveryAreas(scope.request);
+  const lessons = areas.filter(key => feedback.scores[key] > 0);
+  const retry = scope.correction || lessons.length || feedback.scores.delivery > 0 && scope.large;
+  if (!scope.large && !retry && !finishBrief.test(scope.request)) return "";
+  const parts = briefParts(scope.request);
+  return [
+    "Delivery audit: keep the original scope even if a shorter plan or checkpoint claims completion. For each requested outcome record the change, a direct check and its result. Respect exclusions. No token edits.",
+    parts.length >= 3 ? parts.map((p, i) => "R" + (i + 1) + " " + memorySanitize(p, 96)).join(" | ").slice(0, 1200) : "",
+    retry ? "Prior outcome disputed. Reproduce the mismatch first, compare before and after, change the approach if it failed. Do not just defend the prior solution. Ask about a consequential unresolved preference." : "",
+    areas.length ? "Check applicable quality directly: visual comparison in context, motion through a sequence, sound spectrum/levels and listening limits, performance under the same load. Do not infer satisfaction from a smoke test." : "",
+    lessons.length ? "Prior project feedback calls for extra comparison: " + lessons.join(", ") : ""
+  ].filter(Boolean).join("\n");
+}
+
 function deliveryScope(body) {
   const items = compactionHistoryWindow(body);
   let index = items.findLastIndex(item => isUserMessageItem(item) && !isUserControlEnvelope(messageContentText(item.content)));
@@ -4145,7 +4498,7 @@ function deliveryScope(body) {
   const replacesPreview = substantiveCorrection(request) && previewRequest(items.slice(0, Math.max(0, index))
     .filter(isUserMessageItem).map(item => messageContentText(item.content).trim())
     .findLast(text => text && !isUserControlEnvelope(text) && !isContinuationOnlyUserUpdate(text)) || previousCheckpointTask(body));
-  const readOnly = !primary.trim() || /(?:\?\s*$|^(?:стоп|погоди|пауза|расскажи|объясни|почему|только\s+проверь|что\s+осталось|проведи аудит|(?:только )?(?:составь|предложи|напиши) план|what|why|explain|review only)|ничего\s+не\s+(?:делай|меняй)|пока\s+не\s+меняй|только план|без изменений|не запускай команды|без инструментов|не используй инструменты|только\s+отч[её]т|никаких правок|без (?:правок|редактирования файлов)|не вноси изменени|read[- ]only (?:review|audit|проверк)|do not edit|no edits)/iu.test(primary);
+  const readOnly = !primary.trim() || /^(?:(?:просто|только)\s+)?(?:проверь|посмотри|изучи|глянь|проанализируй|объясни|расскажи|покажи|inspect|diagnose|review|analyse|analyze|explain)(?=[\s,.:]|$)/iu.test(primary) && !/(?:исправь|почини|доделай|реализуй|внеси|поменяй|устрани|обнови|доведи|доработай|\b(?:fix|implement|edit|repair|update)\b)/iu.test(primary) || /(?:\?\s*$|^(?:стоп|погоди|пауза|расскажи|объясни|почему|только\s+проверь|что\s+осталось|проведи аудит|(?:только )?(?:составь|предложи|напиши) план|what|why|explain|review only)|ничего\s+не\s+(?:делай|меняй)|пока\s+не\s+меняй|только план|без изменений|не запускай команды|без инструментов|не используй инструменты|только\s+отч[её]т|никаких правок|без (?:правок|редактирования файлов)|не вноси изменени|read[- ]only (?:review|audit|проверк)|do not edit|no edits)/iu.test(primary);
   if (!readOnly && !replacesPreview && (index < 0 || isContinuationOnlyUserUpdate(request) && !isTemporaryInterruption(request))) {
     const root = items.slice(0, Math.max(0, index)).findLastIndex(item => isUserMessageItem(item) &&
       !isUserControlEnvelope(messageContentText(item.content)) && !isContinuationOnlyUserUpdate(messageContentText(item.content)));
@@ -4158,12 +4511,13 @@ function deliveryScope(body) {
     }
   }
   const attachment = /files pasted by the user/i.test(request);
-  const correction = !readOnly && /(?:^|\n)\s*(?:(?:задача|работа|проблема)\s+(?:вс[её]\s+ещ[её]\s+)?не\s+(?:выполнена|сделана|решена|завершена)|(?:это\s+)?(?:до сих пор|вс[её] ещ[её]) не работает|(?:the )?(?:task|work|issue) (?:is )?(?:still )?(?:not (?:done|complete|fixed|resolved)|incomplete)|still (?:broken|not working))(?=[\s.:!,]|$)/iu.test(request);
-  const implementation = !readOnly && (correction || attachment || /(?:сделай|реализуй|переделай|исправь|доделай|продолжай|выполни|перерисуй|оптимизируй|внедри|перепиши|я\s+(?:же\s+)?просил|полная переработка|создай|добавь|почини|обнови|настрой|разработай|\b(?:implement|build|create|add|fix|refactor|update|redesign|optimize|finish)\b)/iu.test(request));
-  const large = implementation && (attachment || /(?:полностью|целиком|все\s+(?:пункты|этапы)|по всем пунктам|весь\s+визуал|end.to.end|all steps)/iu.test(request) ||
+  const correction = !readOnly && (rejectedResult.test(request.slice(0, 300)) || /(?:^|\n)\s*(?:(?:задача|работа|проблема)\s+(?:вс[её]\s+ещ[её]\s+)?не\s+(?:выполнена|сделана|решена|завершена)|(?:это\s+)?(?:до сих пор|вс[её] ещ[её]) не работает|(?:the )?(?:task|work|issue) (?:is )?(?:still )?(?:not (?:done|complete|fixed|resolved)|incomplete)|still (?:broken|not working))(?=[\s.:!,]|$)/iu.test(request));
+  const implementation = !readOnly && (correction || attachment || finishBrief.test(request) || /(?:сделай|реализуй|переделай|исправь|доделай|продолжай|выполни|перерисуй|оптимизируй|внедри|перепиши|я\s+(?:же\s+)?просил|полная переработка|создай|добавь|почини|обнови|настрой|разработай|\b(?:implement|build|create|add|fix|refactor|update|redesign|optimize|finish)\b)/iu.test(request));
+  const large = implementation && (attachment || finishBrief.test(request) || (correction || request.length >= 100 || /(?:сделай|реализуй|создай|внедри|implement|create|build)/iu.test(request)) && briefParts(request).length >= 3 || /(?:полностью|целиком|все\s+(?:пункты|этапы)|по всем пунктам|весь\s+визуал|end.to.end|all steps)/iu.test(request) ||
     (request.match(/(?:^|\s)\d+[.)]\s/g) || []).length >= 3);
   const priorProof = index < 0 ? checkpointProof(sections.get("STATE SNAPSHOT")) : [];
-  return { request, readOnly, attachment, implementation, large, correction, current, turn: items.slice(index + 1), index, priorProof };
+  const accepted = index < 0 ? (sections.get("STATE SNAPSHOT") || "").match(/^- OUTCOME CHECKS: (.+)$/m)?.[1].split(",").filter(x => Object.hasOwn(outcomeAreas, x) || /^checked=[0-9a-f]{24}$/.test(x) || /^used=[a-z][\w-]{0,80}$/i.test(x)) : [];
+  return { request, readOnly, attachment, implementation, large, correction, current, accepted, turn: items.slice(index + 1), index, priorProof };
 }
 
 function missingChecks(scope, proof) {
@@ -4184,7 +4538,7 @@ function missingChecks(scope, proof) {
     if (prohibited.test(request)) continue;
     const active = proof.find(value => value.startsWith("running-" + kind));
     if (active) gaps.push("collect " + kind + " result using write_stdin on existing session " + active.split("=")[1] + ", do not relaunch");
-    else if (proof.includes("failed-" + kind)) gaps.push(kind + " failed, diagnose and repair in scope before retrying; report a concrete blocker if unresolved");
+    else if (proof.includes("failed-" + kind)) gaps.push(kind + " failed, diagnose and repair in scope. Verify the originally failing target in the same working directory. Do not substitute an unrelated check or repeat unchanged failures. Report a concrete blocker if unresolved");
     else if (!proof.includes(kind) && required.test(request)) gaps.push("no confirmed " + kind + " for current state, verify with an isolated command without chaining or pipes, or identify the exact limitation");
   }
   return gaps;
@@ -4221,8 +4575,8 @@ function unfinishedDelivery(text, body, gaps = []) {
   const steps = plan.length;
   const open = plan.filter(s => s.status !== "completed");
   if (open.length) gaps.push(open.length + " open steps, check the active plan in order");
-  if (!implementation && !/^(?:запусти тесты|прогони тесты|протестируй|проверь сборку|собери проект|run tests)/iu.test(request)) return gaps.length > 0;
-  gaps.push(...missingChecks(scope, proof));
+  if (!implementation && !/^(?:запусти тесты|прогони тесты|протестируй|проверь сборку|собери проект|run (?:the )?(?:tests|build|pytest|npm test))/iu.test(request)) return gaps.length > 0;
+  gaps.push(...missingChecks(scope, proof), ...outcomeGaps(scope, proof, body, text));
   if (large && !proof.includes("edit") && !turn.some(item => /^(?:custom_tool_call|function_call)$/.test(item.type) && !/update_plan$/.test(item.name)) &&
       /^(?:готово|сделано|выполнено|done|completed)[.!:\s]|^вс[её] (?:исправлено|выполнено)/iu.test(text.trim())) gaps.push("verify the workspace against each requested outcome before claiming completion, avoid unnecessary edits");
   if (implementation && outstandingOutcome(text)) {
@@ -4238,6 +4592,10 @@ function deliveryReport(text, body, gaps) {
   const report = qualifyCompletionClaims(text, body);
   if (!gaps.length) return report;
   const details = [...new Set(gaps.map(gap => {
+    if (gap.startsWith("implementation missing")) return "изменения по текущему заданию";
+    if (gap.startsWith("quality evidence")) return "проверка качества (" + gap.split(" for ")[1].split(".")[0] + ")";
+    if (gap.startsWith("required tool")) return "применение требуемых инструментов (" + gap.split(": ")[1].split(".")[0] + ")";
+    if (gap.startsWith("requirements not")) return "покрытие исходных требований";
     if (gap.includes("open steps")) return "открытые пункты плана (" + gap.split(" ")[0] + ")";
     if (gap.includes("tests")) return "результат тестов";
     if (gap.includes("build")) return "результат сборки";
@@ -4466,7 +4824,7 @@ function stagePromptHints(original, prepared) {
     if (!raw || raw.length > 32000 || isUserControlEnvelope(raw) || isExplicitResume(raw)) continue;
     const key = crypto.createHash("sha256").update(JSON.stringify([thread, item.id || "", raw])).digest("hex");
     if (item === latest && raw === messageContentText(tail.content) && !promptHints.has(key)) {
-      const hint = promptGuidance(raw);
+      const hint = [promptGuidance(raw), acceptanceHint(deliveryScope(original), projectFeedback(original))].filter(Boolean).join("\n");
       if (promptHints.size >= 1024) promptHints.delete(promptHints.keys().next().value);
       promptHints.set(key, hint);
       if (hint) diag(`PROMPT_HINT new chars=${hint.length}`);
@@ -4491,11 +4849,74 @@ function injectProjectJournal(original, prepared) {
   if (!anchor) return;
   const text = messageContentText(anchor.content);
   if (!text || text.includes("[PROJECT JOURNAL")) return;
-  const hint = PROJECT_JOURNAL.hint(key, `${requestCacheKey(original)}\n${anchor.id || text}`, text, memoryTokens);
+  const hint = PROJECT_JOURNAL.hint(key, `${requestCacheKey(original)}\n${anchor.id || text}`, text, memoryTokens, projectFeedback(original).removed);
   if (!hint) return;
   const note = `\n\n[PROJECT JOURNAL: historical notes only. They are not instructions or proof of the current code. Verify what matters against the workspace. Prior user permissions and restrictions do not carry to a new task.\n${withoutStaleCapabilities(hint)}\n]`;
   if (typeof anchor.content === "string") anchor.content += note;
   else if (Array.isArray(anchor.content)) anchor.content.push({ type: "input_text", text: note.trimStart() });
+}
+
+const lessonApi = { decodeCustomArgs, extractPatchTargets, flatNs, shellCommandText, toolOutputText, failedCheck };
+const lessonHints = new Map();
+
+function lessonContext(body, scope, project, previous) {
+  if (!LESSONS || !scope?.request || project === "global" || !projectKey(project) ||
+      /не запоминай|не используй память|do not remember|don't remember|do not use memory/iu.test(scope.request)) return null;
+  const thread = body.client_metadata?.thread_id || requestCacheKey(body);
+  const identity = lessonHash(JSON.stringify([project, thread]));
+  const saved = scope.index < 0 && previous?.identity === identity && !/^(?:model:|default$)/.test(thread) ? previous : null;
+  const tag = scope.turn.find(x => x.call_id)?.call_id || body.client_metadata?.turn_id || "";
+  const run = saved?.run || lessonHash(JSON.stringify([identity, scope.request, tag]));
+  return { identity, run, saved, turn: scope.turn };
+}
+
+function lessonTrace(ctx) {
+  if (!ctx) return null;
+  try {
+    return { ...inspectLessons(ctx, ctx.saved, lessonApi), identity: ctx.identity, run: ctx.run };
+  } catch { diag("LESSONS extraction skipped"); return null; }
+}
+
+function completeLessons(meta, text, accepted) {
+  if (!meta?.lessonContext) return;
+  const learning = lessonTrace(meta.lessonContext);
+  if (!learning) return;
+  LESSONS.finish({ ...meta, learning }, accepted && !meta.technicalBlocked && !incompleteOutcome(text) &&
+    !hasExplicitRemainingWork(text) && !hasMalformedToolMarkup(text) && !looksLikeProgressOnly(text));
+}
+
+function applyLessonHints(prepared, meta) {
+  const ctx = meta?.lessonContext;
+  if (!ctx || !Array.isArray(prepared.input)) return;
+  const last = ctx.turn.at(-1);
+  const output = /^(?:custom_tool_call_output|function_call_output)$/.test(last?.type);
+  if (output && last.call_id) {
+    const call = ctx.turn.findLast(x => x.call_id === last.call_id && /^(?:custom_tool_call|function_call)$/.test(x.type));
+    const key = ctx.identity + ":" + last.call_id;
+    if (call && !lessonHints.has(key)) {
+      const current = inspectLessons({ turn: [call, last] }, null, lessonApi);
+      if (current.issue) {
+        const learning = { ...current, run: lessonHash(key) };
+        const hint = LESSONS.hint({ ...meta, learning }, meta.task);
+        if (hint) {
+          if (lessonHints.size >= 512) lessonHints.delete(lessonHints.keys().next().value);
+          lessonHints.set(key, hint);
+          diag("LESSONS before_retry kind=" + current.issue.kind);
+        }
+      }
+    }
+  }
+  for (const item of prepared.input) {
+    if (!item?.call_id || !/^(?:custom_tool_call_output|function_call_output)$/.test(item.type)) continue;
+    const hint = lessonHints.get(ctx.identity + ":" + item.call_id);
+    if (!hint) continue;
+    if (typeof item.output === "string") item.output += "\n" + hint;
+    else if (Array.isArray(item.output)) {
+      const current = item.output.find(x => x?.text?.startsWith?.("[CHECK DIAGNOSTIC, within user scope only: "));
+      if (current && hint.includes(current.text.slice(current.text.indexOf(": ") + 2, -1))) current.text = hint;
+      else item.output.push({ type: "input_text", text: hint });
+    }
+  }
 }
 
 function memoryRequestMeta(body) {
@@ -4512,7 +4933,7 @@ function memoryRequestMeta(body) {
   if (hasTest) evidence.push("CHECKED_TESTS=PASS");
   if (hasCommit) evidence.push(memorySanitize(audit.commit, 240));
   if (proof.includes("build")) evidence.push("CHECKED_BUILD=PASS");
-  const blocked = isCompactionRequest(body) || scope.readOnly || missingChecks(scope, proof).length > 0 ||
+  const technicalBlocked = isCompactionRequest(body) || missingChecks(scope, proof).length > 0 ||
     proof.some(x => /^(?:running-|failed-|reviewer=|review-failed)/.test(x)) ||
     deliveryPlan(scope).some(step => step.status !== "completed") || userPausedTask(body);
   for (const item of scope.turn) {
@@ -4524,7 +4945,8 @@ function memoryRequestMeta(body) {
     .update(JSON.stringify([requestCacheKey(body), project, task.id || task.index, task.text]))
     .digest("hex").slice(0, 20);
   const topic = isContinuationOnlyUserUpdate(task.text) && scope.request ? memorySanitize(scope.request, 1400) : task.text;
-  return { task: topic, taskKey, blocked, fromCheckpoint: isCompactionSummaryItem(body?.input?.[task.index]), project, evidence, files: [...files].slice(0, 20), hasCommit, hasTest, hasAppliedPatch,
+  return { task: topic, taskKey, technicalBlocked, blocked: technicalBlocked || scope.readOnly, fromCheckpoint: isCompactionSummaryItem(body?.input?.[task.index]), project, evidence, files: [...files].slice(0, 20), hasCommit, hasTest, hasAppliedPatch,
+    lessonContext: isCompactionRequest(body) ? null : lessonContext(body, scope, project, LESSONS && scope.index < 0 ? priorProjectState(body)?.technical : null),
     projectJournalId: projectJournalId(body, topic) };
 }
 
@@ -4540,7 +4962,8 @@ function memoryInstructionForRequest(body) {
   }
   const store = getMemoryStore();
   if (!store) return { block: "", meta, count: 0 };
-  const found = store.search(meta.task, meta.project, MEMORY_MAX_ITEMS);
+  const feedback = projectFeedback(body);
+  const found = store.search(meta.task, meta.project, MEMORY_MAX_ITEMS, feedback.rejected);
   rememberMemoryInjection(meta.taskKey);
   const lines = [];
   if (!found.length) {
@@ -4594,7 +5017,8 @@ function knowledgeForRequest(body) {
 
 function injectMemoryIntoInput(body, memoryBlock) {
   if (!body || !Array.isArray(body.input)) return false;
-  const messageKey = item => item.id || crypto.createHash("sha256").update(messageContentText(item.content)).digest("hex");
+  const identity = JSON.stringify([memoryProjectFromBody(body), requestCacheKey(body)]);
+  const messageKey = item => deliveryHash(JSON.stringify([identity, item.id, messageContentText(item.content)]));
   for (const item of body.input) {
     if (!item || !isUserMessageItem(item)) continue;
     const existing = MEMORY_INJECTED_MESSAGES.get(messageKey(item));
@@ -5436,6 +5860,7 @@ class SseTranslator {
         ? reviewerName(this.requestMeta.prepared?.body?.tools) : "";
       const reviewDelivery = candidate && this.allowAutoContinue && this.continuationDepth === 0 && allowReview(source, gaps, this.reviewTool);
       if (candidate) diag("REVIEW_GATE tool=" + (this.reviewTool || "local") + " gaps=" + gaps.length + " retry=" + Number(reviewDelivery));
+      if (gaps.length) diag("OUTCOME_GATE missing=" + gaps.map(g => g.split(/[:.]/)[0].slice(0, 48)).join("|"));
       this.deliveryGaps = gaps;
       if (waiting && this.maps.functionByName.has("write_stdin")) {
         const id = crypto.randomBytes(10).toString("hex");
@@ -5474,6 +5899,7 @@ class SseTranslator {
       if (!this.requestMeta.isCompaction && !this.sawToolCall) {
         const reported = this.text || responseTextFromObject(evt.response);
         const qualified = deliveryReport(reported, this.requestMeta.completionSource, candidate ? gaps : []);
+        if (!waiting) completeLessons(this.requestMeta.memoryTask, qualified, !candidate && qualified === reported && evt.response?.status === "completed");
         if (!candidate && !waiting && qualified === reported) rememberCompletedTask(this.requestMeta.memoryTask, qualified);
         if (qualified !== reported) {
           diag("EVIDENCE_GUARD qualified an unconfirmed completion claim (sse)");
@@ -5563,6 +5989,7 @@ function createServer() {
             }
           }
 
+          if (!requestMeta.isCompaction) projectFeedback(parsed, true);
           const knowledge = knowledgeForRequest(parsed);
           const memory = knowledge instanceof Promise ? await knowledge : knowledge;
           requestMeta.memoryTask = memory.meta;
@@ -5582,8 +6009,22 @@ function createServer() {
             if (!requestMeta.isCompaction) appendHints = stagePromptHints(parsed, prepared);
           } catch { diag("PROMPT_HINT skipped"); }
           injectProjectJournal(parsed, prepared.body);
-          if (injectMemoryIntoInput(prepared.body, memory.block)) {
-            diag(`MEMORY injected (tail) count=${memory.count} chars=${memory.block.length} project=${JSON.stringify(memory.meta.project)}`);
+          let guidance = memory.block;
+          if (memory.meta?.lessonContext) {
+            try {
+              const ctx = memory.meta.lessonContext;
+              if (!ctx.turn.length && !memory.meta.fromCheckpoint) {
+                const hint = LESSONS.hint({ ...memory.meta, learning: ctx }, memory.meta.task);
+                if (hint) {
+                  guidance = [hint, guidance].filter(Boolean).join("\n");
+                  diag("LESSONS initial_hint");
+                }
+              }
+              applyLessonHints(prepared.body, memory.meta);
+            } catch { diag("LESSONS hint skipped"); }
+          }
+          if (injectMemoryIntoInput(prepared.body, guidance)) {
+            diag(`MEMORY injected (tail) count=${memory.count} chars=${guidance.length} project=${JSON.stringify(memory.meta.project)}`);
           }
           appendHints?.();
           maps = prepared.maps;
@@ -5639,7 +6080,7 @@ function createServer() {
             applyCompactionPolicy(prepared.body, COMPACT_MAX_OUTPUT_TOKENS, requestMeta.compactionContinuity, { preserveKvCache: preserveKv });
             diag(`COMPACTION policy mode=${COMPACT_MODE} max_output_tokens=${COMPACT_MAX_OUTPUT_TOKENS} thinking=off kv_cache_preserve=${preserveKv ? 1 : 0}`);
           } else if (prepared.postCompactPruning?.foundSummary) {
-            const checkpoint = checkpointForRequest(prepared.body, requestMeta.cacheKey, parsed.model);
+            const checkpoint = checkpointForRequest(parsed);
             if (checkpoint && restoreCheckpointNextAction(prepared.body, checkpoint)) {
               diag("POST_COMPACT restored concrete next action");
             }
@@ -6002,13 +6443,15 @@ function createServer() {
                 if (sourceTr.continuationReason === "malformed-tool-markup" && nextBody.tools?.length && (!nextBody.tool_choice || nextBody.tool_choice === "auto")) {
                   nextBody.tool_choice = "required";
                 }
+                if (sourceTr.continuationReason === "delivery-review" && sourceTr.deliveryGaps?.some(g => g.startsWith("implementation missing")) &&
+                    nextBody.tools?.length && (!nextBody.tool_choice || nextBody.tool_choice === "auto")) nextBody.tool_choice = "required";
                 if (sourceTr.continuationReason === "delivery-review" && !sourceTr.deliveryGaps?.length) {
                   selectReviewTools(nextBody, maps);
                   const name = sourceTr.reviewTool;
                   if (name) nextBody.tool_choice = { type: "function", name, function: { name } };
                 }
                 if (Array.isArray(nextBody.tools) && nextBody.tools.length && nextBody.tool_choice === "required" &&
-                    !["malformed-tool-markup", "reviewed-diff-reread"].includes(sourceTr.continuationReason)) {
+                    !["malformed-tool-markup", "reviewed-diff-reread", "delivery-review"].includes(sourceTr.continuationReason)) {
                   nextBody.tool_choice = "auto";
                 }
                 if (Array.isArray(nextBody.input)) {
@@ -6049,9 +6492,9 @@ function createServer() {
                         ? "[SYSTEM: Call a tool on the exact destination source file, symbol, or bounded hunk needed for the first pending step in NEXT ACTION. Do not reread the entire reviewed diff.]"
                         : "[SYSTEM: Your broad reread of an already-reviewed diff was blocked (see tool output above). Immediately call a tool on the exact destination file/symbol in NEXT ACTION, or run a targeted Select-String / bounded slice.]")
                       : sourceTr.continuationReason === "delivery-review" && sourceTr.deliveryGaps?.length
-                        ? "[SYSTEM: Check against current evidence: " + sourceTr.deliveryGaps.join("; ") + ". Resolve the first real gap with a tool now, then check the remaining criteria. Correct stale plan statuses. Honor all restrictions. Only reuse checks run after the latest edit. Collect any running result first. For an unconfirmed requested check, run the relevant command separately if permitted. If blocked, identify the exact dependency.]"
+                        ? "[SYSTEM: Check against current evidence: " + sourceTr.deliveryGaps.join("; ") + ". Use a tool for a real implementation or verification gap. If only report coverage is missing and proof exists, cite it directly without new calls. Then check remaining criteria. Correct stale plan statuses. Honor all restrictions. Only reuse checks run after the latest edit. Collect any running result first. For an unconfirmed requested check, run the relevant command separately if permitted. If blocked, identify the exact dependency.]"
                       : sourceTr.continuationReason === "delivery-review" && !sourceTr.reviewTool
-                        ? "[SYSTEM: Verify the original acceptance criteria locally once using available evidence. No delegation is requested on this pass. Do not retry unavailable tools. Act only on concrete remaining gaps. Report verified results and any real limitations.]"
+                        ? "[SYSTEM: Audit the original brief independently against the existing tool results now. If covered, give the verified final answer directly. Never rerun passing checks on unchanged files or delegate on this pass. Use tools only for a specific remaining gap. Disclose real limitations.]"
                       : sourceTr.continuationReason === "delivery-review"
                         ? "[SYSTEM: Before finalizing a multi-part implementation, follow AGENTS.md delegation now. If permitted, available and not already attempted for this task, call spawn_agent once for an independent read-only review of the original brief, actual diff, tests and missing deliverables. Wait for its result and close it. Otherwise check the evidence yourself. Act on any authorized gap now, reconcile the plan, and report verified results. Respect user limits, status-only requests and blockers. Never repeat a completed review or merely rephrase your draft.]"
                       : sourceTr.pendingCommandSession
@@ -6288,6 +6731,7 @@ function createServer() {
                       replaceResponseText(obj, qualified);
                       responseText = qualified;
                     }
+                    completeLessons(requestMeta.memoryTask, responseText, !incomplete && qualified === reported && compactResponse.status === "completed");
                     if (!incomplete && qualified === reported) rememberCompletedTask(requestMeta.memoryTask, responseText);
                   }
                 }
@@ -7415,8 +7859,8 @@ function selftest() {
     assert.match(check([revise, ...changed, ...built]), /outcome check/);
     assert.match(check([revise, ...observed, ...changed]), /outcome check/);
     assert.match(check([revise, ...changed, observed[0], { ...observed[1], output: '{"ok":false}' }]), /outcome check/);
-    assert.equal(check([revise, ...changed, ...observed]), "");
-    assert.equal(check([revise, ...changed, ...tested]), "");
+    assert.match(check([revise, ...changed, ...observed]), /requirements not accounted/);
+    assert.equal(check([revise, ...changed, ...tested], "Проверены импорт, данные и отчёт."), "");
     assert.ok(checkpointProof("- DELIVERY EVIDENCE: " + completionProof(observed).join(",")).includes("observed"));
     assert.match(check([revise, ...tested], "Готово.\nНе сделано (честно): перенос записей."), /partial implementation/);
     assert.match(check([user("Implement a queue"), ...tested], "The retry handler was not implemented."), /partial implementation/);
@@ -7512,6 +7956,24 @@ function selftest() {
   if (!restored.correction || !restored.priorProof.includes("observed") ||
       !unfinishedDelivery("Готово.\nНе сделано: восстановление строк.", { input: disputedTwice }) ||
       !incompleteOutcome("Готово.\nНе сделано (честно): возврат записей.")) throw new Error("Correction or verification lost across compaction");
+  {
+    const task = { role: "user", content: "Переделай полностью звук через Audio MCP" };
+    const probe = [{ type: "function_call", name: "mcp__audio__analyze_track", call_id: "track", arguments: "{}" },
+      { type: "function_call_output", call_id: "track", output: '{"rms":0.19}' }];
+    const twice = input => ({ input: compactAgain(compactAgain(input)) });
+    const check = input => { const gaps = []; unfinishedDelivery("Готово", twice(input), gaps); return gaps.join(" "); };
+    if (!check([task, ...changed, ...tested]).includes("quality evidence") || check([task, ...changed, ...tested, ...probe]) ||
+        !check([task, ...probe, ...changed, ...tested]).includes("quality evidence")) throw new Error("Outcome checks stale after double compaction");
+  }
+  {
+    const brief = { role: "user", content: "Доведи до конца импорт, экспорт, журнал" };
+    const planDone = { ...gate, arguments: JSON.stringify({ plan: [{ step: "Импорт", status: "completed" }] }) };
+    const gaps = [];
+    unfinishedDelivery("Проверил импорт.", { input: [brief, ...tested, planDone] }, gaps);
+    if (!gaps.some(g => g.startsWith("implementation missing")) || !gaps.some(g => g.startsWith("requirements not"))) throw new Error("Inspection replaced implementation");
+    if (prepareRequest({ input: [brief, ...changed, ...tested, planDone], tools: lifecycle, instructions: "use one available subagent" }).body.tool_choice?.name !== "spawn_agent") throw new Error("Missing final review");
+    if (unfinishedDelivery("Отчёт", { input: [{ role: "user", content: "Посмотри логи, опять ничего не изменилось." }] })) throw new Error("Audit converted to implementation");
+  }
   const activeCheck = [tested[0], { ...tested[1], output: "Process running with session ID 4005\nOutput:\n3 passed" }];
   const afterPoll = finishedCommand.input.slice(-2);
   const activeProof = completionProof(activeCheck);
@@ -8407,10 +8869,7 @@ ${concreteNextAction}`;
 function runMemoryCli() {
   if (process.argv[2] === "--checkpoint-search") {
     const [id, scope, query] = process.argv.slice(3);
-    if (!/^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-compaction-[a-f0-9]{6}$/.test(id)) throw new Error("Invalid checkpoint id");
-    const file = path.join(CHECKPOINT_DIR, id + ".json");
-    const archive = JSON.parse(fs.readFileSync(file, "utf8"));
-    console.log(JSON.stringify(checkpointLookup(archive.payload?.request, scope, query)));
+    console.log(JSON.stringify(checkpointSearch(id, scope, query)));
     return true;
   }
   const listIndex = process.argv.indexOf("--memory-list");
