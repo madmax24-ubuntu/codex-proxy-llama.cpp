@@ -3184,6 +3184,14 @@ function routeApiExistenceQuestion(body) {
   return true;
 }
 
+function isCommandSessionStatus(text) {
+  const tag = /^<command_sessions>([^<>]+)<\/command_sessions>$/.exec(text.trim());
+  if (!tag) return false;
+  const status = tag[1].trim();
+  return status === "none" || status.split("|").every(part =>
+    /^(?:running|exited;\s*poll to collect)\s+\d+(?:(?:\s*,\s*|\s+)\d+)*$/.test(part.trim()));
+}
+
 function normalizeInstructionMessages(body) {
   if (!body || typeof body !== "object" || !Array.isArray(body.input)) {
     return { moved: 0, roles: [] };
@@ -3214,9 +3222,9 @@ function normalizeInstructionMessages(body) {
       : "";
     const text = messageContentText(item?.content);
 
-    if (role === "developer" && /^<command_sessions>(?:none|running \d+(?:,\s*\d+)*)<\/command_sessions>$/.test(text.trim())) {
+    if (role === "developer" && isCommandSessionStatus(text)) {
       const last = kept.at(-1);
-      if (last?.type === "function_call_output") {
+      if (last?.type === "function_call_output" || last?.type === "custom_tool_call_output") {
         const status = "\n\n" + text.trim();
         if (typeof last.output === "string") {
           kept[kept.length - 1] = { ...last, output: last.output + status };
@@ -3227,6 +3235,8 @@ function normalizeInstructionMessages(body) {
           continue;
         }
       }
+      kept.push(item);
+      continue;
     }
 
     if (role === "system" || role === "developer" || (role === "user" && isAgentsInstructionEnvelope(text))) {
@@ -7738,14 +7748,26 @@ ${concreteNextAction}`;
   }
 
   const sessionPrefix = { instructions: "base", input: [{ role: "user", content: "test" }] };
-  for (const [status, output] of [["running 12, 34", "Process running with session ID 12"], ["none", [{ type: "input_text", text: "Process exited with code 0" }]]]) {
+  for (const [status, output] of [
+    ["running 12, 34", "Process running with session ID 12"],
+    ["running 12 34", "Process running with session ID 34"],
+    ["running 12 56 | exited; poll to collect 34 78", "Process running with session ID 56"],
+    ["exited; poll to collect 12 56", "Output"],
+    ["none", [{ type: "input_text", text: "Process exited with code 0" }]]
+  ]) {
     const snapshot = JSON.stringify(sessionPrefix.input);
     const tag = "<command_sessions>" + status + "</command_sessions>";
-    sessionPrefix.input.push({ type: "function_call_output", call_id: status, output }, { role: "developer", content: tag });
+    sessionPrefix.input.push({ type: "function_call_output", call_id: status, output }, { role: "developer", content: [{ type: "input_text", text: tag }] });
     normalizeInstructionMessages(sessionPrefix);
     if (sessionPrefix.instructions !== "base" || JSON.stringify(sessionPrefix.input.slice(0, -1)) !== snapshot ||
         !toolOutputText(sessionPrefix.input.at(-1)).endsWith(tag)) throw new Error("Session update invalidated earlier prompt");
   }
+  const detachedStatus = { role: "developer", content: "<command_sessions>none</command_sessions>" };
+  const withRules = { role: "developer", content: detachedStatus.content + "\nKeep the rules" };
+  const detached = { instructions: "base", input: [detachedStatus, withRules] };
+  normalizeInstructionMessages(detached);
+  if (detached.input.length !== 1 || detached.input[0] !== detachedStatus ||
+      detached.instructions !== "base\n\n" + withRules.content) throw new Error("Session status misclassified developer instructions");
   const mixedInstructions = prepareRequest({
     model: "llm",
     instructions: "BASE INSTRUCTIONS",
