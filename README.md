@@ -305,6 +305,13 @@ node set_context_size.js --status
 
 See the generated `env.cmd` or `env.sh` for the complete selected profile.
 
+## What's new in v2.1.0
+
+- If the model prints a tool call as text, the proxy discards it and requests a native call. A final streaming retry includes the next open plan step and missing checks.
+- Recovery can wait for an existing reviewer or poll a single running test or build with empty input. If available, `get_goal` can refresh the current task once. Retries are bounded and the proxy never executes commands copied from malformed text.
+- Streaming retries preserve the final event even without a trailing newline. Recovery markers survive compaction to avoid repeating the same lookup.
+- `npm test` runs offline regression tests. Set `CODEX_TEST_CLI` to a Codex executable to include native CLI scenarios with a simulated model.
+
 ## What's new in v2.0.0
 
 - **Technical Lesson Book (`technical_lessons.js`):** Automatically classifies failures across `apply_patch`, MCP schemas, dependencies, syntax, types, assertions, and builds (`python`, `node`, `cargo`, `dotnet`, `go`), injects `[CHECK DIAGNOSTIC]` hints before retries, and stores verified fixes and relapses in `technical-lessons.json` (90-day retention, 30-day half-life decay).

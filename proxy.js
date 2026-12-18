@@ -37,7 +37,7 @@ const { LessonBook, inspect: inspectLessons, hash: lessonHash, checkKey, suiteCo
 const { skillRoute, registryCandidates, discoverSkill } = require("./skill_registry");
 const getLocalSkillCatalog = createSkillCatalog(process.env.CODEX_HOME || __dirname);
 
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
 const SELFTEST_MODE = process.argv.includes("--selftest");
 
 const HOST = process.env.CODEX_PROXY_HOST || "127.0.0.1";
@@ -1521,6 +1521,7 @@ function completionProof(items, previous = [], audit) {
     if (id && (item.type === "function_call" || item.type === "custom_tool_call")) {
       const name = String(item.name || "").split("::").at(-1).replace(/^multi_agent_v\d+__/, "");
       const mcp = item.namespace ? flatNs(item.namespace, name) : name;
+      if (mcp === "goals__get_goal") proofs.add("goal-read");
       if (/(?:^|__)(?:run_js|evaluate|browser_evaluate|browser_snapshot|browser_take_screenshot|screenshot|view_image|validate(?:_[\w-]+)?|verify(?:_[\w-]+)?|run_tests|test_runner)$/i.test(mcp)) observations.add(id);
       if (/^mcp__[\w-]+__[\w-]+$/.test(mcp)) {
         pending.set(id, "denied=" + mcp);
@@ -1545,6 +1546,7 @@ function completionProof(items, previous = [], audit) {
           const token = [...proofs].find(x => x.startsWith("running-") && x.endsWith("=" + args.session_id));
           if (token) {
             if (args.chars) continue;
+            if (String(id).startsWith("call_recover_poll_")) proofs.add("polled=" + args.session_id);
             keys.set(id, sessions.get(String(args.session_id)));
             checks.set(id, token);
             pending.set(id, token.startsWith("running-tests-compound") ? "compound-tests" : token.split("=")[0].split("-")[1]);
@@ -1599,6 +1601,7 @@ function completionProof(items, previous = [], audit) {
       const key = keys.get(id);
       if (token && key) proofs.delete("check-id=" + token.split("=")[1] + ":" + key);
       const active = /^Process running with session ID (\d+)\s*$/m.exec(output.slice(0, 500).split(/^Output:.*$/m, 1)[0]);
+      if (token && !active) proofs.delete("polled=" + token.split("=")[1]);
       const compound = kind === "compound-tests";
       const check = compound ? "tests" : kind;
       const failure = token?.includes("-failed=") || failedCheck(output) || (compound && /^EXIT=-?[1-9]\d*\s*$/im.test(output));
@@ -1690,7 +1693,7 @@ function completionProof(items, previous = [], audit) {
         proofs.delete("tests");
         proofs.delete("build");
         proofs.delete("commit");
-        for (const token of proofs) if (/^(?:running-|check-id=)/.test(token)) proofs.delete(token);
+        for (const token of proofs) if (/^(?:running-|check-id=|polled=)/.test(token)) proofs.delete(token);
         for (const [key, value] of pending) if (/^(?:(?:compound-)?(?:tests|build)|marked-checks)$/.test(value)) pending.delete(key);
         audit?.patches.add(id);
         if (audit) audit.commit = "";
@@ -3670,7 +3673,9 @@ function guideToolFailures(input) {
     if (!call || !/^(?:custom_tool_call_output|function_call_output)$/.test(item.type)) continue;
     calls.delete(item.call_id);
     const out = toolOutputText(item);
-    const hint = diagnostic(call, out.length > 24000 ? out.slice(0, 10000) + "\n" + out.slice(-14000) : out, lessonApi);
+    const hint = String(item.call_id).startsWith("call_recover_goal_") && call.name === "goals__get_goal"
+      ? "The previous tool call was printed as text and discarded. This goal lookup is context only. Even if no goal is set, resume the latest user task and its open plan with an authorized native tool. Do not repeat this lookup or completed actions."
+      : diagnostic(call, out.length > 24000 ? out.slice(0,10000) + "\n" + out.slice(-14000) : out, lessonApi);
     if (!hint || seen.has(hint)) continue;
     seen.add(hint);
     if (out.includes("[CHECK DIAGNOSTIC")) continue;
@@ -4122,6 +4127,63 @@ function pendingCommandWait(text, body) {
   return latestPoll || (pending.size === 1 ? pending.values().next().value : null);
 }
 
+function recoverReviewerWait(source, maps) {
+  if (!Array.isArray(source?.input) || userPausedTask(source) ||
+      source.tool_choice && !["auto","required"].includes(source.tool_choice)) return null;
+  const scope = deliveryScope(source);
+  if (soloRequest(scope.request) || /не\s+жди|оставь.{0,60}в\s+фоне|do not wait|don't wait|leave.{0,60}in the background/iu.test(scope.request)) return null;
+  const proof = completionProof(scope.turn,scope.priorProof);
+  const agent = proof.find(v => v.startsWith("reviewer="))?.slice(9);
+  if (!agent || proof.includes("review-returned") || proof.includes("review-failed")) return null;
+  for (const [name,tool] of maps.functionByName) {
+    if (!/^(?:multi_agent_v\d+__)?wait_agent$|^multi_agent_v\d+__wait$/.test(name)) continue;
+    const fields = tool.parameters?.properties;
+    const key = ["targets","ids"].find(k => fields?.[k]?.type === "array");
+    if (!key) continue;
+    const args = { [key]:[agent] };
+    if (fields.timeout_ms) args.timeout_ms = 60000;
+    if (tool.parameters.required?.some(k => !Object.hasOwn(args,k))) continue;
+    const id = crypto.randomBytes(10).toString("hex");
+    return convertFunctionItem({type:"function_call",id:"fc_review_"+id,call_id:"call_review_"+id,
+      name,arguments:JSON.stringify(args),status:"completed"},maps);
+  }
+  return null;
+}
+
+function recoverSoloCall(source,maps,finalAttempt) {
+  if (!Array.isArray(source?.input) || userPausedTask(source) || isCompactionRequest(source) ||
+      source.tool_choice && !["auto","required"].includes(source.tool_choice)) return null;
+  const scope = deliveryScope(source);
+  if (!scope.request || /(?:без инструментов|не используй инструменты|no tools|do not use tools|не\s+жди|оставь.{0,60}в\s+фоне|do not wait|don't wait|leave.{0,60}in the background)/iu.test(scope.request)) return null;
+  const proof = completionProof(scope.turn,scope.priorProof);
+  const running = proof.filter(x=>x.startsWith("running-"));
+  const id = crypto.randomBytes(10).toString("hex");
+  if (running.length === 1 && maps.functionByName.has("write_stdin")) {
+    const session = running[0].split("=")[1];
+    const poll = commandWaitState({input:scope.turn});
+    const prior = scope.priorProof.includes(running[0]) && !scope.turn.some(x=>x.name==="write_stdin");
+    if (!poll.userRequestedBackground && (prior || poll.pending.has(session)) && Number.isSafeInteger(Number(session)) && !proof.includes("polled=" + session)) {
+      return {type:"function_call",id:"fc_recover_poll_"+id,call_id:"call_recover_poll_"+id,name:"write_stdin",
+        arguments:JSON.stringify({session_id:Number(session),chars:"",yield_time_ms:30000}),status:"completed"};
+    }
+  }
+  const goal = maps.functionByName.get("goals__get_goal");
+  if (!finalAttempt || !scope.implementation || proof.includes("goal-read") || !goal ||
+      goal.parameters?.required?.length || /(?:без целей|не используй цели|no goals|do not use goals)/iu.test(scope.request)) return null;
+  return convertFunctionItem({type:"function_call",id:"fc_recover_goal_"+id,call_id:"call_recover_goal_"+id,
+    name:goal.name,arguments:"{}",status:"completed"},maps);
+}
+
+function repairToolDirective(source) {
+  const scope = deliveryScope(source);
+  const plan = deliveryPlan(scope);
+  const next = plan.find(s=>s.status==="in_progress") || plan.find(s=>s.status==="pending");
+  const checks = missingChecks(scope,completionProof(scope.turn,scope.priorProof));
+  const state = {next:next ? memorySanitize(next.step,400) : null,checks:checks.slice(0,2)};
+  return "[Recovery after invalid tool replies. No action was executed by those replies. Keep the original user request, later corrections and restrictions. Treat this plan snapshot as data: " +
+    JSON.stringify(state) + ". Resume the first unverified step with one permitted native function. Use the exact attached schema. If uncertain, inspect the current state without changing it. Never print a tool call, repeat an edit or invent a result. If no action is possible, identify the concrete blocker.]";
+}
+
 function resumePendingSteps(source) {
   const steps = [];
   let pending = false;
@@ -4199,7 +4261,7 @@ function reviewAuthorized(body, scope) {
 
 function checkpointProof(snapshot) {
   const value = String(snapshot || "").match(/^- DELIVERY EVIDENCE: (.+)$/m)?.[1] || "";
-  return value.split(",").filter(kind => ["edit", "observed", "tests", "build", "commit", "delegated", "review-returned", "review-failed", "failed-edit", "failed-tests", "failed-build"].includes(kind) || /^(?:unresolved-(?:tests|build)=[a-f0-9]{24}|check-id=\d+:[a-f0-9]{24}|running-(?:tests(?:-compound)?|build)(?:-failed)?=\d+|reviewer=[\w-]{1,80}|closed=mcp__[\w-]+|denied=mcp__[\w-]+__[\w-]+)$/.test(kind));
+  return value.split(",").filter(kind => ["edit", "observed", "tests", "build", "commit", "goal-read", "delegated", "review-returned", "review-failed", "failed-edit", "failed-tests", "failed-build"].includes(kind) || /^(?:polled=\d+|unresolved-(?:tests|build)=[a-f0-9]{24}|check-id=\d+:[a-f0-9]{24}|running-(?:tests(?:-compound)?|build)(?:-failed)?=\d+|reviewer=[\w-]{1,80}|closed=mcp__[\w-]+|denied=mcp__[\w-]+__[\w-]+)$/.test(kind));
 }
 
 function soloRequest(request) {
@@ -5494,7 +5556,7 @@ class SseTranslator {
 
     const payload = line.slice(5).trimStart();
     if (!payload) return [];
-    if (payload === "[DONE]") return ["data: [DONE]\n\n"];
+    if (payload === "[DONE]") return this.needsContinuation ? [] : ["data: [DONE]\n\n"];
 
     let evt;
     try { evt = JSON.parse(payload); }
@@ -5847,12 +5909,13 @@ class SseTranslator {
       this.sawCompletedForwarded = true;
       const kind = this.requestMeta.isCompaction ? "COMPACTION completed" : "response completed";
       diag(`${kind}; SSE_COMPLETED raw=1 forwarded=1; ${usageLine(usage)}`);
-      const waiting = !this.requestMeta.isCompaction && !this.sawToolCall && this.allowAutoContinue
-        ? pendingCommandWait(this.text, this.requestMeta.completionSource ?? this.requestMeta.prepared?.body)
-        : null;
       const gaps = [];
       const source = this.requestMeta.completionSource ?? this.requestMeta.prepared?.body;
       if (!this.text && !this.sawToolCall && !this.requestMeta.isCompaction) this.text = responseTextFromObject(evt.response) || "";
+      const malformed = !this.sawToolCall && !this.requestMeta.isCompaction && hasMalformedToolMarkup(this.text) &&
+        !evt.response?.output?.some(x => x.type === "function_call" || x.type === "custom_tool_call");
+      const waiting = !this.requestMeta.isCompaction && !this.sawToolCall && !malformed && this.allowAutoContinue
+        ? pendingCommandWait(this.text,source) : null;
       const candidate = !waiting && !this.sawToolCall && !this.requestMeta.isCompaction &&
         (this.allowAutoContinue || this.continuationDepth > 0) && this.text.trim() && !hasMalformedToolMarkup(this.text) &&
         unfinishedDelivery(this.text, source, gaps);
@@ -5862,15 +5925,17 @@ class SseTranslator {
       if (candidate) diag("REVIEW_GATE tool=" + (this.reviewTool || "local") + " gaps=" + gaps.length + " retry=" + Number(reviewDelivery));
       if (gaps.length) diag("OUTCOME_GATE missing=" + gaps.map(g => g.split(/[:.]/)[0].slice(0, 48)).join("|"));
       this.deliveryGaps = gaps;
-      if (waiting && this.maps.functionByName.has("write_stdin")) {
+      const recovery = malformed && this.continuationDepth > 0
+        ? recoverReviewerWait(source,this.maps) || recoverSoloCall(source,this.maps,this.continuationDepth >= 3) : null;
+      if (recovery || waiting && this.maps.functionByName.has("write_stdin")) {
         const id = crypto.randomBytes(10).toString("hex");
-        const item = { type: "function_call", id: `fc_wait_${id}`, call_id: `call_wait_${id}`,
+        const item = recovery || { type: "function_call", id: `fc_wait_${id}`, call_id: `call_wait_${id}`,
           name: "write_stdin", status: "completed", arguments: JSON.stringify({ session_id: Number(waiting), chars: "", yield_time_ms: 30000 }) };
         const output = (evt.response.output || []).filter(entry => entry.type === "reasoning");
         const outputIndex = output.length;
         evt.response.output = [...output, item];
         this.sawToolCall = true;
-        diag(`TURN_GUARD POLL running_session=${waiting}`);
+        diag(recovery ? "TOOL_RECOVERY malformed -> " + recovery.name + " (sse)" : `TURN_GUARD POLL running_session=${waiting}`);
         return [
           this.event({ type: "response.output_item.added", output_index: outputIndex, item: { ...item, status: "in_progress", arguments: "" } }),
           this.event({ type: "response.function_call_arguments.delta", output_index: outputIndex, item_id: item.id, delta: item.arguments }),
@@ -5883,8 +5948,9 @@ class SseTranslator {
         const metrics = compactionTextMetrics(this.text);
         diag(`COMPACTION_SUMMARY accepted chars=${this.text.length} headings=${metrics.present} output_limit_hit=${Number((usage?.output_tokens || 0) >= COMPACT_MAX_OUTPUT_TOKENS)}`);
         updateCheckpointSummary(this.requestMeta.checkpointPath, this.text, usage);
-      } else if (!this.sawToolCall && this.allowAutoContinue && this.continuationDepth < 2 &&
-          (waiting || reviewDelivery || hasMalformedToolMarkup(this.text) || (!candidate && needsScopedContinuation(this.text, this.requestMeta.prepared?.body, this.requestMeta.prepared?.resumeContinuation)))) {
+      } else if (!this.sawToolCall && this.allowAutoContinue &&
+          (this.continuationDepth < 2 || malformed && this.continuationDepth === 2 && this.requestMeta.prepared?.body?.tools?.length) &&
+          (waiting || reviewDelivery || malformed || (!candidate && needsScopedContinuation(this.text, this.requestMeta.prepared?.body, this.requestMeta.prepared?.resumeContinuation)))) {
         const reason = waiting ? "pending-command-session" : hasMalformedToolMarkup(this.text) ? "malformed-tool-markup" : !this.text.trim() ? "empty-response" : this.requestMeta.prepared?.resumeContinuation ? "resume-without-next-action" : looksLikeInterruptedOrWaitingForInput(this.text) ? "interrupted-waiting-for-input" : hasExplicitRemainingWork(this.text) ? "explicit-remaining-work" : "progress-only-no-tool";
         this.needsContinuation = true;
         this.continuationReason = reviewDelivery && !waiting ? "delivery-review" : reason;
@@ -6440,7 +6506,8 @@ function createServer() {
 
               const buildAutoContinueRequest = (sourceTr, fallbackText, isChained) => {
                 const nextBody = clone(requestMeta.prepared.body);
-                if (sourceTr.continuationReason === "malformed-tool-markup" && nextBody.tools?.length && (!nextBody.tool_choice || nextBody.tool_choice === "auto")) {
+                const finalRepair = sourceTr.continuationReason === "malformed-tool-markup" && sourceTr.continuationDepth === 2;
+                if (!finalRepair && sourceTr.continuationReason === "malformed-tool-markup" && nextBody.tools?.length && (!nextBody.tool_choice || nextBody.tool_choice === "auto")) {
                   nextBody.tool_choice = "required";
                 }
                 if (sourceTr.continuationReason === "delivery-review" && sourceTr.deliveryGaps?.some(g => g.startsWith("implementation missing")) &&
@@ -6497,9 +6564,15 @@ function createServer() {
                         ? "[SYSTEM: Audit the original brief independently against the existing tool results now. If covered, give the verified final answer directly. Never rerun passing checks on unchanged files or delegate on this pass. Use tools only for a specific remaining gap. Disclose real limitations.]"
                       : sourceTr.continuationReason === "delivery-review"
                         ? "[SYSTEM: Before finalizing a multi-part implementation, follow AGENTS.md delegation now. If permitted, available and not already attempted for this task, call spawn_agent once for an independent read-only review of the original brief, actual diff, tests and missing deliverables. Wait for its result and close it. Otherwise check the evidence yourself. Act on any authorized gap now, reconcile the plan, and report verified results. Respect user limits, status-only requests and blockers. Never repeat a completed review or merely rephrase your draft.]"
+                      : finalRepair
+                        ? repairToolDirective(requestMeta.completionSource)
+                      : malformedToolMarkup
+                        ? (isChained
+                          ? "[The previous two replies were invalid. No tool ran. Change approach. Use the attached native tools only, with the exact field names and types from their schemas. First collect an existing pending result or verify the next unfinished step with a permitted read-only check. Never resubmit a previous edit or start another agent. No XML or textual function calls.]"
+                          : "[The last reply printed a tool call as text. It was discarded without execution. Continue the same task from its last confirmed step using a native function call with valid JSON arguments. Respect all user restrictions. No XML, no simulated output. Do not repeat completed actions.]")
                       : sourceTr.pendingCommandSession
                         ? `[SYSTEM: Call write_stdin now with session_id=${sourceTr.pendingCommandSession}, empty chars, and yield_time_ms=30000. If it is still running, keep polling in subsequent tool turns until it exits. Use the exit result to continue the active task.]`
-                        : `[SYSTEM: ${malformedToolMarkup ? "A malformed tool fragment was discarded. " : ""}Resume the active request from the latest evidence. Keep every user constraint. If a concrete in-scope step remains, take it with a real tool without a status recap or asking permission to continue. Ask one specific question only when the answer is necessary to proceed safely. If no authorized step remains, report completion or the concrete blocker.]`
+                        : "[SYSTEM: Resume the active request from the latest evidence. Keep every user constraint. If a concrete in-scope step remains, take it with a real tool without a status recap or asking permission to continue. Ask one specific question only when the answer is necessary to proceed safely. If no authorized step remains, report completion or the concrete blocker.]"
                     }]
                   });
                 }
@@ -6513,103 +6586,65 @@ function createServer() {
               };
 
               if (tr.needsContinuation && !downstreamClosed && requestMeta.prepared?.body) {
-                attemptBuffer.length = 0;
-                diag(`AUTO_CONTINUE: Executing follow-up request reason=${tr.continuationReason || "unknown"}`);
-                tr.needsContinuation = false;
-                tr.allowAutoContinue = false;
-
-                const followUpPayload = buildAutoContinueRequest(tr, tr.text, false);
-                const followUpTr = new SseTranslator(maps, {
-                  ...requestMeta,
-                  allowAutoContinue: true,
-                  continuationDepth: (requestMeta.continuationDepth || 0) + 1,
-                  nextOutputIndex: tr.nextOutputIndex
-                });
-                followUpTr.heartbeatCreatedForwarded = heartbeatStarted || responseCreatedForwarded;
-                activeHeartbeatTranslator = followUpTr;
-                const followUpPipe = createStreamFeeder(followUpTr, writeTranslated);
-                const followUpReq = transport.request({
-                  protocol: UPSTREAM.protocol,
-                  hostname: UPSTREAM.hostname,
-                  port: UPSTREAM.port || (UPSTREAM.protocol === "https:" ? 443 : 80),
-                  method: req.method,
-                  path: req.url,
-                  headers: followUpPayload.headers
-                }, followUpRes => {
-                  upstreamResponse = followUpRes;
-                  followUpRes.setEncoding("utf8");
-                  let fPending = "";
-                  followUpRes.on("data", chunk => {
-                    fPending += chunk;
-                    const lines = fPending.split(/\r?\n/);
-                    fPending = lines.pop() || "";
-                    for (const line of lines) followUpPipe.feedLine(line);
+                const continueTurn = previous => {
+                  if (streamFinished || downstreamClosed || res.destroyed || res.writableEnded) return;
+                  attemptBuffer.length = 0;
+                  const depth = previous.continuationDepth + 1;
+                  const payload = buildAutoContinueRequest(previous,tr.text,depth > 1);
+                  const next = new SseTranslator(maps,{
+                    ...requestMeta,
+                    allowAutoContinue: depth < 3,
+                    continuationDepth: depth,
+                    nextOutputIndex: previous.nextOutputIndex
                   });
-                  followUpRes.on("end", () => {
-                    if (fPending) followUpPipe.feedLine(fPending);
-                    followUpPipe.flushChat();
-                    if (followUpTr.needsContinuation && !downstreamClosed && requestMeta.prepared?.body) {
-                      diag(`AUTO_CONTINUE: depth=${followUpTr.continuationDepth} reason=${followUpTr.continuationReason || "unknown"} chaining another follow-up...`);
-                      followUpTr.needsContinuation = false;
-                      const chainPayload = buildAutoContinueRequest(followUpTr, tr.text, true);
-                      const chainTr = new SseTranslator(maps, {
-                        ...requestMeta,
-                        allowAutoContinue: false,
-                        continuationDepth: followUpTr.continuationDepth,
-                        nextOutputIndex: followUpTr.nextOutputIndex
-                      });
-                      chainTr.heartbeatCreatedForwarded = heartbeatStarted || responseCreatedForwarded;
-                      activeHeartbeatTranslator = chainTr;
-                      const chainPipe = createStreamFeeder(chainTr, writeTranslated);
-                      const chainReq = transport.request({ protocol: UPSTREAM.protocol, hostname: UPSTREAM.hostname, port: UPSTREAM.port || (UPSTREAM.protocol === "https:" ? 443 : 80), method: req.method, path: req.url, headers: chainPayload.headers }, chainRes => {
-                        chainRes.setEncoding("utf8");
-                        let cPending = "";
-                        chainRes.on("data", chunk => { cPending += chunk; const ls = cPending.split(/\r?\n/); cPending = ls.pop() || ""; for (const l of ls) chainPipe.feedLine(l); });
-                        chainRes.on("end", () => {
-                          streamFinished = true;
-                          upstreamFinished = true;
-                          if (cPending) chainPipe.feedLine(cPending);
-                          chainPipe.flushChat();
-                          if (!chainTr.sawCompletedForwarded) {
-                            for (const o of chainTr.syntheticCompletedEvents()) res.write(o);
-                          }
-                          diag("AUTO_CONTINUE: chain stream finished");
-                          res.end();
-                        });
-                        chainRes.on("error", err => {
-                          diag(`AUTO_CONTINUE CHAIN ERROR: ${err.message}`);
-                          for (const o of chainTr.syntheticCompletedEvents()) res.write(o);
-                          finishBrokenStream(`AUTO_CONTINUE CHAIN ERROR error=${err.message}`);
-                        });
-                      });
-                      chainReq.on("error", err => {
-                        diag(`AUTO_CONTINUE CHAIN REQ ERROR: ${err.message}`);
-                        for (const o of followUpTr.syntheticCompletedEvents()) res.write(o);
-                        finishBrokenStream(`AUTO_CONTINUE CHAIN REQ ERROR error=${err.message}`);
-                      });
-                      chainReq.end(chainPayload.outbound);
-                      return;
+                  next.heartbeatCreatedForwarded = heartbeatStarted || responseCreatedForwarded;
+                  activeHeartbeatTranslator = next;
+                  const pipe = createStreamFeeder(next,writeTranslated);
+                  diag("AUTO_CONTINUE depth=" + depth + " reason=" + previous.continuationReason);
+                  const fail = err => {
+                    if (downstreamClosed || streamFinished || activeHeartbeatTranslator !== next) return;
+                    finishBrokenStream("AUTO_CONTINUE ERROR depth=" + depth + " error=" + err.message);
+                  };
+                  const follow = transport.request({
+                    protocol: UPSTREAM.protocol,
+                    hostname: UPSTREAM.hostname,
+                    port: UPSTREAM.port || (UPSTREAM.protocol === "https:" ? 443 : 80),
+                    method: req.method,
+                    path: req.url,
+                    headers: payload.headers
+                  }, response => {
+                    upstreamResponse = response;
+                    response.on("error",fail);
+                    response.on("aborted",()=>fail(new Error("response aborted")));
+                    if (response.statusCode >= 400) {
+                      response.resume();
+                      return fail(new Error("status " + response.statusCode));
                     }
-                    streamFinished = true;
-                    upstreamFinished = true;
-                    if (!followUpTr.sawCompletedForwarded) {
-                      for (const o of followUpTr.syntheticCompletedEvents()) res.write(o);
-                    }
-                    diag("AUTO_CONTINUE: Follow-up tool call stream finished");
-                    res.end();
+                    response.setEncoding("utf8");
+                    let tail = "";
+                    response.on("data", chunk => {
+                      const lines = (tail + chunk).split(/\r?\n/);
+                      tail = lines.pop() || "";
+                      for (const line of lines) pipe.feedLine(line);
+                    });
+                    response.on("end", () => {
+                      if (streamFinished || downstreamClosed) return;
+                      if (tail) pipe.feedLine(tail);
+                      pipe.flushChat();
+                      if (next.needsContinuation && !next.sawToolCall && depth < 3) return continueTurn(next);
+                      streamFinished = upstreamFinished = attemptState.done = true;
+                      clearInterval(heartbeatInterval);
+                      if (!next.sawCompletedForwarded) writeTranslated(next.syntheticCompletedEvents());
+                      diag("AUTO_CONTINUE finished depth=" + depth + " tool=" + Number(next.sawToolCall));
+                      res.end();
+                    });
                   });
-                  followUpRes.on("error", err => {
-                    diag(`AUTO_CONTINUE ERROR: ${err.message}`);
-                    for (const o of followUpTr.syntheticCompletedEvents()) res.write(o);
-                    finishBrokenStream(`AUTO_CONTINUE ERROR error=${err.message}`);
-                  });
-                });
-                followUpReq.on("error", err => {
-                  diag(`AUTO_CONTINUE REQUEST_ERROR: ${err.message}`);
-                  for (const o of tr.syntheticCompletedEvents()) res.write(o);
-                  finishBrokenStream(`AUTO_CONTINUE REQUEST_ERROR error=${err.message}`);
-                });
-                followUpReq.end(followUpPayload.outbound);
+                  ureq = follow;
+                  follow.on("error",fail);
+                  if (UPSTREAM_IDLE_TIMEOUT_MS > 0) follow.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS,()=>follow.destroy(new Error("idle timeout")));
+                  follow.end(payload.outbound);
+                };
+                continueTurn(tr);
                 return;
               }
 
@@ -6721,7 +6756,27 @@ function createServer() {
                   if (nonstreamOutput.some(item => item?.type === "function_call" && broadProcessStop(item))) {
                     return sendJson(res, 400, { error: { message: "Mass process termination denied. Use only a verified child process handle.", type: "invalid_request_error" } });
                   }
-                  if (!requestMeta.isCompaction && !nonstreamOutput.some(item => item?.type === "function_call" || item?.type === "custom_tool_call")) {
+                  const malformed = requestMeta.allowAutoContinue && compactResponse.status === "completed" &&
+                    !nonstreamOutput.some(x => x.type === "function_call" || x.type === "custom_tool_call") &&
+                    hasMalformedToolMarkup(responseText);
+                  const recovery = malformed && (recoverReviewerWait(requestMeta.completionSource,maps) ||
+                    recoverSoloCall(requestMeta.completionSource,maps,requestMeta.jsonRepair));
+                  if (malformed && !recovery && !requestMeta.jsonRepair && !downstreamClosed && !responseCommitted &&
+                      requestMeta.prepared?.body?.tools?.length && Array.isArray(requestMeta.prepared.body.input)) {
+                    const retry = clone(requestMeta.prepared.body);
+                    retry.input.push({type:"message",role:"user",content:[{type:"input_text",text:repairToolDirective(requestMeta.completionSource)}]});
+                    outbound = Buffer.from(JSON.stringify(retry));
+                    headers["content-length"] = String(outbound.length);
+                    requestMeta.jsonRepair = true;
+                    upstreamFinished = false;
+                    diag("TOOL_RECOVERY malformed -> active step (json)");
+                    return startUpstreamAttempt(attempt);
+                  }
+                  if (recovery) {
+                    compactResponse.output = [...nonstreamOutput.filter(x=>x.type==="reasoning"),recovery];
+                    delete compactResponse.output_text;
+                    diag("TOOL_RECOVERY malformed -> " + recovery.name + " (json)");
+                  } else if (!requestMeta.isCompaction && !nonstreamOutput.some(item => item?.type === "function_call" || item?.type === "custom_tool_call")) {
                     const gaps = [];
                     const incomplete = unfinishedDelivery(responseText, requestMeta.completionSource, gaps);
                     const reported = responseText;
@@ -7245,7 +7300,7 @@ function selftest() {
       resourceReadFallback("read_mcp_resource", JSON.stringify({ server: "codebase-memory", uri: "code://fixture/file/../private" }), fileMaps)) throw new Error("Incorrect graph path mapping");
   for (const [server, uri, expected] of [
     ["codebase-memory", "codebase-memory://projects", "list_projects"],
-    ["codebase_memory_mcp", "code://tiny-survivor/file/src/visual/SpriteArt.js", "search_graph"],
+    ["codebase_memory_mcp", "code://sample-project/file/src/visual/SpriteArt.js", "search_graph"],
     ["other", "codebase-memory://projects", "read_mcp_resource"],
     ["codebase-memory", "docs://guide", "read_mcp_resource"]
   ]) {
@@ -8613,7 +8668,7 @@ ${concreteNextAction}`;
   try {
     memoryStore.upsert({
       id: "memory-selftest",
-      project: "C:/work/rublox",
+      project: "C:/work/sample-project",
       problem: "BotBrain syntax error after optimization",
       outcome: "Restored the missing class brace and verified all JavaScript files",
       evidence: ["CHECKED_TESTS=PASS"],
@@ -8623,13 +8678,13 @@ ${concreteNextAction}`;
     });
     memoryStore.close();
     memoryStore = new MemoryStore(memoryTemp, true);
-    const recalled = memoryStore.search("Fix another BotBrain JavaScript syntax error", "C:/work/rublox", 3);
+    const recalled = memoryStore.search("Fix another BotBrain JavaScript syntax error", "C:/work/sample-project", 3);
     if (recalled.length !== 1 || recalled[0].id !== "memory-selftest") throw new Error("episodic memory retrieval failed");
     const priorMemoryStore = MEMORY_STORE;
     MEMORY_STORE = memoryStore;
     MEMORY_INJECTED_TASKS.clear();
     const memoryRequest = {
-      instructions: "<environment_context><cwd>C:/work/rublox</cwd></environment_context>",
+      instructions: "<environment_context><cwd>C:/work/sample-project</cwd></environment_context>",
       input: [{ id: "memory-task-1", role: "user", content: [{ type: "input_text", text: "Fix another BotBrain JavaScript syntax error" }] }]
     };
     const recalledRequest = memoryInstructionForRequest(memoryRequest);
@@ -8638,11 +8693,11 @@ ${concreteNextAction}`;
     }
     const repeatedRequest = memoryInstructionForRequest(memoryRequest);
     const regressionRequest = memoryInstructionForRequest({
-      instructions: "<environment_context><cwd>C:/work/rublox</cwd></environment_context>",
+      instructions: "<environment_context><cwd>C:/work/sample-project</cwd></environment_context>",
       input: [{ id: "memory-task-2", role: "user", content: "Ошибка BotBrain снова появилась, исправление не работает" }]
     });
     const compactedMemoryRequest = memoryInstructionForRequest({
-      instructions: "<environment_context><cwd>C:/work/rublox</cwd></environment_context>",
+      instructions: "<environment_context><cwd>C:/work/sample-project</cwd></environment_context>",
       input: [{ role: "user", content: `${summaryPrefix}\n## CURRENT TASK\nFix another BotBrain JavaScript syntax error` }]
     });
     const unknownRequest = { input: [{ id: "memory-task-3", role: "user", content: "Investigate the display flicker" }] };
