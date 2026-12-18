@@ -1515,6 +1515,7 @@ function completionProof(items, previous = [], audit) {
   const observations = new Set();
   const pending = new Map();
   const checks = new Map();
+  const markers = new Map();
   let agent = previous.find(value => value.startsWith("reviewer="))?.slice(9);
   for (const item of items) {
     const id = item?.call_id || item?.id;
@@ -1549,12 +1550,19 @@ function completionProof(items, previous = [], audit) {
             if (String(id).startsWith("call_recover_poll_")) proofs.add("polled=" + args.session_id);
             keys.set(id, sessions.get(String(args.session_id)));
             checks.set(id, token);
+            const marker = token.match(/-marked:([A-Z_]+)(?:-failed)?=/);
+            if (marker) markers.set(id, marker[1]);
             pending.set(id, token.startsWith("running-tests-compound") ? "compound-tests" : token.split("=")[0].split("-")[1]);
           }
         } catch {}
         continue;
       }
-      const command = /^(?:exec_command|shell_command)$/i.test(name) ? shellCommandText(typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments)).trim() : "";
+      let command = /^(?:exec_command|shell_command)$/i.test(name) ? shellCommandText(typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments)).trim() : "";
+      const marked = /^([^;&|\r\n]+?)[ \t]*;[ \t]*(?:echo|Write-Output)[ \t]+("?)((?:[a-z]+_)?EXIT(?:_?CODE)?)=\$LASTEXITCODE\2[ \t]*;?$/i.exec(command);
+      if (marked && marked[3].length <= 32 && (suiteCommand(marked[1]) || /\bbuild\b/i.test(marked[1]))) {
+        command = marked[1].trim();
+        markers.set(id, marked[3].toUpperCase());
+      }
       if (command && probeOnly(command)) continue;
       if (/^(?:(?:node|python3?|py|pwsh|powershell)(?:\.exe)?\s+(?:-File\s+)?\S*(?:smoke|verify|validate|check|test)[\w.-]*\.(?:m?js|py|ps1)|(?:npm|pnpm|yarn)(?:\.cmd)?\s+run\s+(?:check|verify|smoke|validate)(?:[:\-]\S+)?)(?:\s|$)/i.test(command) && !/[;&|\r\n]/.test(command)) observations.add(id);
       if (/^(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?test\s*;\s*(?:echo|Write-Output)\s+"EXIT=\$LASTEXITCODE"\s*;\s*(?:npm|pnpm|yarn)(?:\.cmd)?\s+run\s+build\s*;\s*(?:echo|Write-Output)\s+"EXIT=\$LASTEXITCODE"\s*;?$/i.test(command)) {
@@ -1604,17 +1612,20 @@ function completionProof(items, previous = [], audit) {
       if (token && !active) proofs.delete("polled=" + token.split("=")[1]);
       const compound = kind === "compound-tests";
       const check = compound ? "tests" : kind;
-      const failure = token?.includes("-failed=") || failedCheck(output) || (compound && /^EXIT=-?[1-9]\d*\s*$/im.test(output));
+      const marker = markers.get(id);
+      const exits = marker ? [...output.matchAll(new RegExp("^" + marker + "=(-?\\d+)\\s*$","gim"))] : [];
+      const failure = token?.includes("-failed=") || failedCheck(output) || exits.some(m => m[1] !== "0") || (compound && /^EXIT=-?[1-9]\d*\s*$/im.test(output));
       proofs.delete(check);
       if (active) {
         if (key) {
           sessions.set(active[1], key);
           proofs.add("check-id=" + active[1] + ":" + key);
         }
-        proofs.add("running-" + check + (compound ? "-compound" : "") + (failure ? "-failed=" : "=") + active[1]);
+        proofs.add("running-" + check + (compound ? "-compound" : marker ? "-marked:" + marker : "") + (failure ? "-failed=" : "=") + active[1]);
         continue;
       }
       if (toolStatus(output) === "pending") continue;
+      if (marker && !failure && (exits.length !== 1 || !output.trimEnd().toUpperCase().endsWith(marker + "=0"))) continue;
       if (failure) {
         if (key && !unavailable(output) && !emptySuite(output)) proofs.add("unresolved-" + check + "=" + key);
         proofs.add("failed-" + check);
@@ -1740,10 +1751,11 @@ function qualifyCompletionClaims(text, body) {
     if (!operation) return line;
     proof ||= completionProof(scope.turn, scope.priorProof);
     if (proof.includes(operation) && !proof.some(x => x.startsWith("running-" + operation))) return line;
-    if (operation === "build") return "Прокси не получил подтверждение успешной сборки.";
-    return operation === "commit"
-      ? "Коммит: прокси не получил подтверждение создания."
+    const note = operation === "build" ? "Сборка: результат не подтверждён."
+      : operation === "commit" ? "Коммит: прокси не получил подтверждение создания."
       : "Тесты: прокси не получил подтверждение успешного запуска.";
+    const rest = line.match(/[.!?,;—](?=\s+\S)[\s\S]*$/)?.[0].slice(1) || "";
+    return note + rest;
   }).join("\n");
 }
 function repeatRecoveryDirective(recovery) {
@@ -2049,8 +2061,9 @@ function isUserControlEnvelope(text) {
 function isContinuationOnlyUserUpdate(text) {
   const value = String(text || "").trim();
   if (!value) return false;
-  if (/^(?:продолжай|продолжи|также|дополнительно|и ещё|и еще|continue|resume)(?=\s|[,.:!]|$)/iu.test(value)) return true;
+  if (/^(?:продолжай|продолжи|также|дополнительно|и ещё|и еще|не забывай(?:те)?|не забудь(?:те)?|помни(?:те)?|keep in mind|remember to|don[’']t forget|continue|resume)(?=\s|[,.:!]|$)/iu.test(value)) return true;
   if (value.length > 700) return false;
+  if (/^(?:меня (?:это|результат) не устраивает|(?:это|результат) (?:неприемлемо|низкого качества)|(?:ты |это |результат )[^.!?\n]{0,120}\s(?:низкого качества|неприемлемого качества|не соответствует требованиям)|(?:this|that|the result) (?:is )?(?:still )?(?:unacceptable|not good enough))(?=[\s,.!]|$)/iu.test(value)) return true;
   if (/^(?:я\s+(?:же\s+)?просил[а]?|напомню,?\s+что|ты\s+хочешь\s+сказать,?\s+что|ещ[её]\s+куча\s+работы)(?:\s|,)/iu.test(value)) return true;
   if (isExplicitResume(value)) return true;
   return /^(?:да|ок(?:ей)?|хорошо|делай|продолжай|согласен|верно|погоди|стоп|кстати|и\s+ещ[её]|ещ[её]|только\s+не|кроме|не\s+надо|готово|починил(?:а|и)?|исправил(?:а|и)?|сделал(?:а|и)?|перезапустил(?:а|и)?)(?=\s|[,.:;!?]|$)/iu.test(value);
@@ -4233,14 +4246,15 @@ function reviewKey(body) {
   return JSON.stringify([thread, user.id || crypto.createHash("sha256").update(messageContentText(user.content)).digest("hex")]);
 }
 
-function allowReview(body, gaps, spawn) {
-  const key = reviewKey(body);
+function allowReview(body, gaps, spawn, auditKey = "") {
+  const audit = !!auditKey || gaps.length > 0 && gaps.every(g => g.startsWith("requirements not accounted"));
+  const key = reviewKey(body) || auditKey || (audit && deliveryScope(body).turn.find(item => item.call_id)?.call_id);
   const edit = gaps.length && body.input?.findLast?.(x => x.name === "apply_patch" && (x.type === "custom_tool_call" || x.type === "function_call"));
   const revision = edit ? crypto.createHash("sha256").update(JSON.stringify(edit.input ?? edit.arguments ?? "")).digest("hex").slice(0, 16) : "";
-  const category = gaps.length ? revision + ":" + gaps.map(g => g.split(":")[0]).join("|") : spawn ? "delegate" : "local";
-  if (!key) return gaps.length > 0;
+  const category = audit ? "audit" : gaps.length ? revision + ":" + gaps.map(g => g.split(":")[0]).join("|") : spawn ? "delegate" : "local";
+  if (!key) return !audit && gaps.length > 0;
   const attempts = reviewAttempts.get(key) || new Set();
-  if (attempts.has(category) || attempts.size >= 8) return false;
+  if ((audit && attempts.size) || attempts.has(category) || attempts.size >= 8) return false;
   attempts.add(category);
   reviewAttempts.set(key, attempts);
   if (reviewAttempts.size > 512) reviewAttempts.delete(reviewAttempts.keys().next().value);
@@ -4261,7 +4275,7 @@ function reviewAuthorized(body, scope) {
 
 function checkpointProof(snapshot) {
   const value = String(snapshot || "").match(/^- DELIVERY EVIDENCE: (.+)$/m)?.[1] || "";
-  return value.split(",").filter(kind => ["edit", "observed", "tests", "build", "commit", "goal-read", "delegated", "review-returned", "review-failed", "failed-edit", "failed-tests", "failed-build"].includes(kind) || /^(?:polled=\d+|unresolved-(?:tests|build)=[a-f0-9]{24}|check-id=\d+:[a-f0-9]{24}|running-(?:tests(?:-compound)?|build)(?:-failed)?=\d+|reviewer=[\w-]{1,80}|closed=mcp__[\w-]+|denied=mcp__[\w-]+__[\w-]+)$/.test(kind));
+  return value.split(",").filter(kind => ["edit", "observed", "tests", "build", "commit", "goal-read", "delegated", "review-returned", "review-failed", "failed-edit", "failed-tests", "failed-build"].includes(kind) || /^(?:polled=\d+|unresolved-(?:tests|build)=[a-f0-9]{24}|check-id=\d+:[a-f0-9]{24}|running-(?:tests(?:-compound)?|build)(?:-marked:[A-Z_]{1,32})?(?:-failed)?=\d+|reviewer=[\w-]{1,80}|closed=mcp__[\w-]+|denied=mcp__[\w-]+__[\w-]+)$/.test(kind));
 }
 
 function soloRequest(request) {
@@ -4341,7 +4355,7 @@ function primaryTaskText(request) {
   return clauses.filter(clause => !delegated.test(clause.trim()) || globalLimit.test(clause)).join(". ");
 }
 
-const rejectedResult = /(?:ничего не (?:изменилось|поменялось|сделано)|(?:ты |он )?(?:опять |снова )?(?:ничего не сделал|не закрыл задачу)|опять закончил|не то,? что я просил|до сих пор не исправ|так и не (?:сделал|исправил|работает)|(?:задача|работа) не выполнена|вс[её] (?:ещ[её]|так же) не работает|\b(?:nothing (?:has )?changed|still (?:broken|not working|not fixed)|not what I asked|you didn't fix)\b)/iu;
+const rejectedResult = /(?:\n[^.!?\n]{0,120}\s(?:низкого качества|неприемлемого качества|не соответствует требованиям|not good enough)|ничего не (?:изменилось|поменялось|сделано)|(?:ты |он )?(?:опять |снова )?(?:ничего не сделал|не закрыл задачу)|опять закончил|не то,? что я просил|до сих пор не исправ|так и не (?:сделал|исправил|работает)|(?:задача|работа) не выполнена|вс[её] (?:ещ[её]|так же) не работает|\b(?:nothing (?:has )?changed|still (?:broken|not working|not fixed)|not what I asked|you didn't fix)\b)/iu;
 const finishBrief = /(?:доведи.{0,50}до конца|до конца (?:заняться|сделать)|доработай|доделай|закрой все|finish the (?:whole|entire)|complete all)/iu;
 const outcomeAreas = {
   visual: /(?:визуал|дизайн|интерфейс(?![а-я]* (?:api|класс|метод))|в[её]рстк|график[уаи]|перерис|оформлен|visual design|redesign|layout|\bui\b)/iu,
@@ -4618,6 +4632,12 @@ function outstandingOutcome(text) {
   });
 }
 
+function needsUserDecision(text, request) {
+  return /(?:остановись при (?:первой )?ошибке|stop on (?:the )?first (?:failure|error))/iu.test(request) ||
+    /\?\s*$/.test(text) && !/(?:продолж(?:ить|ать|аем)|могу продолжить|(?:shall|should) I continue|continue)\s*\?\s*$/iu.test(text) ||
+    /(?:блокер(?!ов нет|а нет)|нужн[оа]\s+(?:уточнение|решение|разрешение)|нет доступа|отказано в доступе|permission denied|blocked by|blocker:)/iu.test(text);
+}
+
 function unfinishedDelivery(text, body, gaps = []) {
   if (!Array.isArray(body?.input) || body.tool_choice === "none" || userPausedTask(body)) return false;
   const scope = deliveryScope(body);
@@ -4632,7 +4652,7 @@ function unfinishedDelivery(text, body, gaps = []) {
       : "wait for the existing reviewer, inspect the result and close it; if unavailable check locally, never respawn");
   }
   if (readOnly) return gaps.length > 0;
-  if (/(?:блокер(?!ов нет|а нет)|нужн[оа]\s+(?:уточнение|решение|разрешение)|нет доступа|отказано в доступе|permission denied|blocked by|blocker:)/iu.test(text)) return false;
+  if (needsUserDecision(text,request)) return false;
   const plan = deliveryPlan(scope);
   const steps = plan.length;
   const open = plan.filter(s => s.status !== "completed");
@@ -4649,15 +4669,33 @@ function unfinishedDelivery(text, body, gaps = []) {
     turn.some(item => item.type === "function_call" || item.type === "custom_tool_call");
 }
 
+const auditDirective = "[SYSTEM: Silently check the original task and later corrections against the actual results. The last tool result alone does not settle the task. Reuse valid evidence. If a concrete in-scope step remains, take it now with a native tool. For a recoverable failure diagnose the cause and change approach, never blindly replay an action. Respect all restrictions. If done give the verified result, if blocked identify the exact dependency. Ask only if a decision is essential.]";
+
+function shouldAuditDelivery(text, body) {
+  if (!body?.tools?.length || !Array.isArray(body.input) || body.tool_choice && body.tool_choice !== "auto" ||
+      userPausedTask(body) || !text?.trim()) return false;
+  const scope = deliveryScope(body);
+  if (scope.readOnly || needsUserDecision(text,scope.request) || /(?:только (?:отч[её]т|статус)|подведи итог|без инструментов|ничего не (?:делай|меняй)|status only|no tools)/iu.test(scope.request)) return false;
+  const calls = scope.turn.filter(item => /^(?:custom_tool_call|function_call)$/.test(item.type));
+  if (!calls.length) return false;
+  const last = scope.turn.findLast(item => /^(?:custom_tool_call_output|function_call_output)$/.test(item.type));
+  const result = last && last.call_id === calls.at(-1).call_id ? toolOutputText(last) : "";
+  const failed = /^(?:Process exited with code|Exit code:)\s*-?[1-9]\d*\b/im.test(result.slice(0,700).split(/^Output:.*$/m,1)[0]) ||
+    toolStatus(result) === "fail" || /^(?:tool call failed|MCP error|apply_patch verification failed)/i.test(result.trim());
+  const substantial = scope.large || calls.length >= 8 && (scope.implementation || calls.some(item => item.name === "apply_patch"));
+  if (!substantial && !(scope.implementation && failed) && qualifyCompletionClaims(text, body) === text) return false;
+  return !!calls[0].call_id && allowReview(body, [], "", calls[0].call_id);
+}
+
 function deliveryReport(text, body, gaps) {
   if (hasMalformedToolMarkup(text)) return "Модель вернула текст вместо вызова инструмента. Этот вызов не выполнен, завершение задачи не подтверждено.";
   const report = qualifyCompletionClaims(text, body);
+  gaps = gaps.filter(gap => !gap.startsWith("requirements not accounted"));
   if (!gaps.length) return report;
   const details = [...new Set(gaps.map(gap => {
     if (gap.startsWith("implementation missing")) return "изменения по текущему заданию";
     if (gap.startsWith("quality evidence")) return "проверка качества (" + gap.split(" for ")[1].split(".")[0] + ")";
     if (gap.startsWith("required tool")) return "применение требуемых инструментов (" + gap.split(": ")[1].split(".")[0] + ")";
-    if (gap.startsWith("requirements not")) return "покрытие исходных требований";
     if (gap.includes("open steps")) return "открытые пункты плана (" + gap.split(" ")[0] + ")";
     if (gap.includes("tests")) return "результат тестов";
     if (gap.includes("build")) return "результат сборки";
@@ -5922,6 +5960,8 @@ class SseTranslator {
       this.reviewTool = candidate && !gaps.length && reviewAuthorized(source, deliveryScope(source))
         ? reviewerName(this.requestMeta.prepared?.body?.tools) : "";
       const reviewDelivery = candidate && this.allowAutoContinue && this.continuationDepth === 0 && allowReview(source, gaps, this.reviewTool);
+      const audit = !candidate && !waiting && !malformed && !this.sawToolCall && !this.requestMeta.isCompaction &&
+        this.allowAutoContinue && !this.continuationDepth && shouldAuditDelivery(this.text, source);
       if (candidate) diag("REVIEW_GATE tool=" + (this.reviewTool || "local") + " gaps=" + gaps.length + " retry=" + Number(reviewDelivery));
       if (gaps.length) diag("OUTCOME_GATE missing=" + gaps.map(g => g.split(/[:.]/)[0].slice(0, 48)).join("|"));
       this.deliveryGaps = gaps;
@@ -5950,10 +5990,10 @@ class SseTranslator {
         updateCheckpointSummary(this.requestMeta.checkpointPath, this.text, usage);
       } else if (!this.sawToolCall && this.allowAutoContinue &&
           (this.continuationDepth < 2 || malformed && this.continuationDepth === 2 && this.requestMeta.prepared?.body?.tools?.length) &&
-          (waiting || reviewDelivery || malformed || (!candidate && needsScopedContinuation(this.text, this.requestMeta.prepared?.body, this.requestMeta.prepared?.resumeContinuation)))) {
+          (waiting || reviewDelivery || audit || malformed || (!candidate && needsScopedContinuation(this.text, this.requestMeta.prepared?.body, this.requestMeta.prepared?.resumeContinuation)))) {
         const reason = waiting ? "pending-command-session" : hasMalformedToolMarkup(this.text) ? "malformed-tool-markup" : !this.text.trim() ? "empty-response" : this.requestMeta.prepared?.resumeContinuation ? "resume-without-next-action" : looksLikeInterruptedOrWaitingForInput(this.text) ? "interrupted-waiting-for-input" : hasExplicitRemainingWork(this.text) ? "explicit-remaining-work" : "progress-only-no-tool";
         this.needsContinuation = true;
-        this.continuationReason = reviewDelivery && !waiting ? "delivery-review" : reason;
+        this.continuationReason = audit ? "self-audit" : reviewDelivery && !waiting ? "delivery-review" : reason;
         diag(`TURN_GUARD AUTO_CONTINUE depth=${this.continuationDepth} reason=${this.continuationReason} chars=${this.text.length}`);
         this.pendingCommandSession = waiting;
         this.sawCompletedForwarded = false;
@@ -6558,6 +6598,8 @@ function createServer() {
                       ? (isChained
                         ? "[SYSTEM: Call a tool on the exact destination source file, symbol, or bounded hunk needed for the first pending step in NEXT ACTION. Do not reread the entire reviewed diff.]"
                         : "[SYSTEM: Your broad reread of an already-reviewed diff was blocked (see tool output above). Immediately call a tool on the exact destination file/symbol in NEXT ACTION, or run a targeted Select-String / bounded slice.]")
+                      : sourceTr.continuationReason === "self-audit"
+                        ? auditDirective
                       : sourceTr.continuationReason === "delivery-review" && sourceTr.deliveryGaps?.length
                         ? "[SYSTEM: Check against current evidence: " + sourceTr.deliveryGaps.join("; ") + ". Use a tool for a real implementation or verification gap. If only report coverage is missing and proof exists, cite it directly without new calls. Then check remaining criteria. Correct stale plan statuses. Honor all restrictions. Only reuse checks run after the latest edit. Collect any running result first. For an unconfirmed requested check, run the relevant command separately if permitted. If blocked, identify the exact dependency.]"
                       : sourceTr.continuationReason === "delivery-review" && !sourceTr.reviewTool
@@ -6761,15 +6803,20 @@ function createServer() {
                     hasMalformedToolMarkup(responseText);
                   const recovery = malformed && (recoverReviewerWait(requestMeta.completionSource,maps) ||
                     recoverSoloCall(requestMeta.completionSource,maps,requestMeta.jsonRepair));
-                  if (malformed && !recovery && !requestMeta.jsonRepair && !downstreamClosed && !responseCommitted &&
+                  const audit = !malformed && requestMeta.allowAutoContinue && !requestMeta.jsonRepair &&
+                    !downstreamClosed && !responseCommitted && compactResponse.status === "completed" &&
+                    !nonstreamOutput.some(x => x.type === "function_call" || x.type === "custom_tool_call") &&
+                    shouldAuditDelivery(responseText, requestMeta.completionSource);
+                  if ((malformed || audit) && !recovery && !requestMeta.jsonRepair && !downstreamClosed && !responseCommitted &&
                       requestMeta.prepared?.body?.tools?.length && Array.isArray(requestMeta.prepared.body.input)) {
                     const retry = clone(requestMeta.prepared.body);
-                    retry.input.push({type:"message",role:"user",content:[{type:"input_text",text:repairToolDirective(requestMeta.completionSource)}]});
+                    if (audit) retry.input.push({type:"message",role:"assistant",content:[{type:"output_text",text:responseText}]});
+                    retry.input.push({type:"message",role:"user",content:[{type:"input_text",text:audit ? auditDirective : repairToolDirective(requestMeta.completionSource)}]});
                     outbound = Buffer.from(JSON.stringify(retry));
                     headers["content-length"] = String(outbound.length);
                     requestMeta.jsonRepair = true;
                     upstreamFinished = false;
-                    diag("TOOL_RECOVERY malformed -> active step (json)");
+                    diag(audit ? "TURN_GUARD self-audit (json)" : "TOOL_RECOVERY malformed -> active step (json)");
                     return startUpstreamAttempt(attempt);
                   }
                   if (recovery) {

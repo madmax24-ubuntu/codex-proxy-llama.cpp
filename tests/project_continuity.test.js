@@ -280,6 +280,31 @@ test("project plan, reviewer, tools and cold memory survive repeated compactions
     const steps = ["Изучить структуру","Реализовать экспорт","Проверка субагентом","Запустить тесты","Проверить сортировку"];
     const plan = n => result("update_plan",{plan:steps.map((step,i)=>({step,status:i<n?"completed":i===n?"in_progress":"pending"}))},"Plan updated");
     const root = user("Исправь экспорт данных и запусти тесты с проверкой субагентом. Коммит не делай.");
+    await t.test("one final audit after a reminder preserves work, respects stops and forwards native calls",async()=>{
+      const brief = user("Обнови импорт и сверку результатов.");
+      const work = [brief,user("Не забывай про локальные данные."),...Array.from({length:7},()=>result("exec_command",{cmd:"ls"},"Exit code: 0")).flat(),
+        ...result("exec_command",{cmd:"npm run build; echo BUILD_EXIT=$LASTEXITCODE"},"Exit code: 0\nOutput:\nBUILD_EXIT=0")];
+      const draft="Сборка прошла.";
+      const attached=[fn("exec_command")];
+      for(const answer of ["Какой файл выбрать?","Блокер: нет доступа к серверу."])
+        await terminal(work,answer,1,false,"llm",attached);
+      await terminal([...work,user("Стоп")],draft,1,false,"llm",attached);
+      const events=await terminal(work,draft,2,true,"llm",attached);
+      assert.doesNotMatch(events,/Сборка прошла|не получил подтверждение/u);
+      assert.match(JSON.stringify(outbound.at(-1).input.at(-1)),/Silently check/);
+      assert.match(await terminal(work,draft,1,false,"llm",attached),/Сборка прошла/u);
+      terminalJson=true;
+      terminalFixture="Ошибка выполнения.";
+      resumedTool=true;
+      const input=[user("Исправь импорт."),...result("exec_command",{cmd:"node import.js"},"Exit code: 1")];
+      const response=await fetch(origin+"/v1/responses",{method:"POST",headers:{"content-type":"application/json"},
+        body:JSON.stringify({input,model:"llm",stream:false,tools:attached}),signal:AbortSignal.timeout(6000)});
+      assert.equal((await response.json()).output[0].name,"exec_command");
+      assert.match(JSON.stringify(outbound.at(-1).input.at(-1)),/Silently check/);
+      terminalJson=false;
+      terminalFixture="";
+      resumedTool=false;
+    });
     await t.test("solo recovery after three invalid replies keeps the active step, constraints and SSE boundary",async () => {
       const bad = "<tool_call><function=exec_command><parameter=command>NEVER_REPLAY</parameter></function></tool_call>";
       const task = user("Исправь экспорт. Не коммить. Работай без субагентов.");

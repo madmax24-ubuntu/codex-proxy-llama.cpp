@@ -72,6 +72,27 @@ const pair = (cmd, output, workdir = "api", name = "exec_command") => {
     { type: "function_call_output", call_id, output }];
 };
 const carry = proof => checkpointProof("- DELIVERY EVIDENCE: " + proof.join(","));
+test("PowerShell exit markers verify one check, including a poll after compaction",()=>{
+  for (const [command,marker,kind] of [["npm run build","BUILD_EXIT","build"],["pytest","TEST_EXIT","tests"]]) {
+    const cmd = command + "; echo " + marker + "=$LASTEXITCODE";
+    const good = ok+"\r\n"+marker+"=0\r\r\n";
+    assert.ok(completionProof(pair(cmd,good)).includes(kind));
+    for (const output of [ok,good+marker+"=1",bad+"\n"+marker+"=0",ok+"\n"+marker+"=1",good+marker+"=0"])
+      assert.ok(!completionProof(pair(cmd,output)).includes(kind));
+    assert.ok(!completionProof(pair(command+"; echo "+marker+"=0",good)).includes(kind));
+    const failed=carry(completionProof(pair(cmd,ok+"\n"+marker+"=4")));
+    assert.ok(failed.includes("failed-"+kind));
+    assert.ok(completionProof(pair(command,ok),failed).includes(kind));
+    const active=carry(completionProof(pair(cmd,"Process running with session ID 95\nOutput:")));
+    const poll=pair("",good,"api","write_stdin");
+    poll[0].arguments='{"session_id":95,"chars":""}';
+    assert.ok(completionProof(poll,active).includes(kind));
+    poll[1].output=ok;
+    assert.ok(!completionProof(poll,active).includes(kind));
+  }
+  const input=[task,...pair("npm run build",bad)];
+  assert.match(qualifyCompletionClaims("Сборка прошла. Изменён импорт.",{input}),/Изменён импорт/);
+});
 test("solo fallback polls a confirmed check once, never an id from text or an unrelated service",()=>{
   const {recoverSoloCall} = proxy.exports;
   const tools = [{type:"function",name:"write_stdin",parameters:{type:"object",properties:{}}}];
