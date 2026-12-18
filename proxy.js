@@ -854,7 +854,7 @@ function applyCompactionPolicy(body, limit = COMPACT_MAX_OUTPUT_TOKENS, continui
   body.tool_choice = "none";
   body.parallel_tool_calls = false;
   const anchor = compactionContinuityPrompt(continuity);
-  const contract = `COMPACTION OUTPUT CONTRACT: Return only a dense Russian checkpoint. The first line must be # CONTEXT CHECKPOINT SUMMARY. Use Markdown headings in this exact order: CURRENT TASK, WORK COMPLETED, DECISIONS AND CONSTRAINTS, STATE SNAPSHOT, OPEN ISSUES, PARKED TASKS, NEXT ACTION. Every heading is mandatory; write '- Нет.' when empty. CRITICAL REQUIREMENT: Review the entire preceding chronological history (both tool calls and tool outputs) carefully. List ALL verified edits, commits, builds, and passing checks under WORK COMPLETED, citing exact file paths, symbol names, line numbers, and outcomes. Keep STATE SNAPSHOT concise (<= 12 short bullets; NEVER paste raw multiline scripts or full logs). NEVER mark failed, reverted, or unverified tool calls as completed; put failures and unresolved checks under OPEN ISSUES. NEVER list already completed steps in OPEN ISSUES or NEXT ACTION. Under CURRENT TASK, preserve the authoritative continuity anchor below instead of reviving an older task. Under NEXT ACTION, resume the exact first unfinished step (with exact file paths, symbols/line ranges, and commands). Target 1400-2600 tokens, start NEXT ACTION before token 3000, and finish it with a complete sentence.${anchor ? `\n\n${anchor}` : ""}`;
+  const contract = `COMPACTION OUTPUT CONTRACT: Return only a dense Russian checkpoint. The first line must be # CONTEXT CHECKPOINT SUMMARY. Use Markdown headings in this exact order: CURRENT TASK, WORK COMPLETED, DECISIONS AND CONSTRAINTS, STATE SNAPSHOT, OPEN ISSUES, PARKED TASKS, NEXT ACTION. Every heading is mandatory; write '- Нет.' when empty. CRITICAL REQUIREMENT: Review the entire preceding chronological history (both tool calls and tool outputs) carefully. List ALL verified edits, commits, builds, and passing checks under WORK COMPLETED, citing exact file paths, symbol names, line numbers, and outcomes. Keep STATE SNAPSHOT concise (<= 12 short bullets; NEVER paste raw multiline scripts or full logs). NEVER mark failed, reverted, or unverified tool calls as completed; put failures and unresolved checks under OPEN ISSUES. NEVER list already completed steps in OPEN ISSUES or NEXT ACTION. Under CURRENT TASK, preserve the authoritative continuity anchor below instead of reviving an older task. Under NEXT ACTION, resume the exact first unfinished step (with exact file paths, symbols/line ranges, and commands). Use only as much space as the verified facts require. End NEXT ACTION with a complete sentence. Never include drafting notes or token targets. A plan or a claim alone is not proof of implementation.${anchor ? `\n\n${anchor}` : ""}`;
 
   const preserveKv = Boolean(options.preserveKvCache ?? (COMPACT_KV_CACHE_PRESERVE && !SELFTEST_MODE));
 
@@ -888,7 +888,7 @@ function applyCompactionPolicy(body, limit = COMPACT_MAX_OUTPUT_TOKENS, continui
   if (Array.isArray(body.input) && body.input.length) {
     const lastItem = body.input[body.input.length - 1];
     if (isUserMessageItem(lastItem)) {
-      const explicitPrompt = `${preserveKv ? `${contract}\n\n` : ""}Выполняется КОМПАКЦИЯ КОНТЕКСТА. Создай подробный и точный # CONTEXT CHECKPOINT SUMMARY на русском языке.\nВНИМАНИЕ:\n1. Записывай в '## WORK COMPLETED' ТОЛЬКО то, что подтверждено успешным результатом инструмента ([РЕЗУЛЬТАТ]: Success / Exit code: 0 / passed). Неудачные или отклонённые вызовы фиксируй в '## OPEN ISSUES'.\n2. Обязательно сохрани точные пути к файлам, имена функций/структур, номера строк, хеши коммитов, коды ошибок и счётчики тестов.\n3. В '## CURRENT TASK' сохрани активную задачу из AUTHORITATIVE CONTINUITY ANCHOR.\n4. В '## NEXT ACTION' укажи точный следующий незавершённый шаг (файл, символ/диапазон строк, команда проверки), чтобы продолжить ровно с этого места без повторной разведки.${anchor ? `\n\n${anchor}` : ""}`;
+      const explicitPrompt = `${preserveKv ? `${contract}\n\n` : ""}Выполняется КОМПАКЦИЯ КОНТЕКСТА. Создай подробный и точный # CONTEXT CHECKPOINT SUMMARY на русском языке.\nВНИМАНИЕ:\n1. Записывай в '## WORK COMPLETED' ТОЛЬКО то, что подтверждено успешным результатом инструмента ([РЕЗУЛЬТАТ]: Success / Exit code: 0 / passed). Неудачные или отклонённые вызовы фиксируй в '## OPEN ISSUES'.\n2. Обязательно сохрани точные пути к файлам, имена функций/структур, номера строк, хеши коммитов, коды ошибок и счётчики тестов.\n3. В '## CURRENT TASK' сохрани активную задачу из AUTHORITATIVE CONTINUITY ANCHOR.\n4. Цитируй неоднозначные дополнения дословно. Не додумывай ограничения, параметры и критерии. Варианты трактовки оставь открытым вопросом, проверь их по проекту до реализации. Не заполняй объём выдуманными деталями.\n5. В '## NEXT ACTION' укажи точный следующий незавершённый шаг (файл, символ/диапазон строк, команда проверки), чтобы продолжить ровно с этого места без повторной разведки.${anchor ? `\n\n${anchor}` : ""}`;
       if (typeof lastItem.content === "string") {
         lastItem.content = explicitPrompt;
       } else if (Array.isArray(lastItem.content)) {
@@ -1068,6 +1068,7 @@ function cacheMcpToolNamespaces(body) {
 function restoreMcpToolNamespaces(body) {
   if (!Array.isArray(body?.tools) || !CACHED_MCP_NAMESPACES.length) return;
   const attached = new Set(body.tools.filter(tool => tool?.type === "namespace").map(tool => normalizeMcpServerName(tool.name)));
+  if (!body.input?.some?.(isCompactionSummaryItem)) return;
   for (const tool of CACHED_MCP_NAMESPACES) if (!attached.has(normalizeMcpServerName(tool.name))) body.tools.push(clone(tool));
 }
 
@@ -1558,7 +1559,7 @@ function completionProof(items, previous = [], audit) {
         continue;
       }
       let command = /^(?:exec_command|shell_command)$/i.test(name) ? shellCommandText(typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments)).trim() : "";
-      const marked = /^([^;&|\r\n]+?)[ \t]*;[ \t]*(?:echo|Write-Output)[ \t]+("?)((?:[a-z]+_)?EXIT(?:_?CODE)?)=\$LASTEXITCODE\2[ \t]*;?$/i.exec(command);
+      const marked = /^([^;&|\r\n]+?)[ \t]*;[ \t]*(?:echo|Write-Output|Write-Host)[ \t]+("?)((?:[a-z]+_)?EXIT(?:_?CODE)?)=\$LASTEXITCODE\2[ \t]*;?$/i.exec(command);
       if (marked && marked[3].length <= 32 && (suiteCommand(marked[1]) || /\bbuild\b/i.test(marked[1]))) {
         command = marked[1].trim();
         markers.set(id, marked[3].toUpperCase());
@@ -2356,6 +2357,7 @@ function compactionContinuityPrompt(continuity) {
   const lines = [
     "AUTHORITATIVE CONTINUITY ANCHOR (proxy-preserved; newer than any older checkpoint):",
     "System/developer/AGENTS/environment envelopes are policy context, never the user's active task.",
+    "Only explicit user instructions define scope. Checkpoint commentary is fallible. Do not treat inferred features as requirements.",
     `ACTIVE USER REQUEST: ${continuity.task}`
   ];
   if (!isGenericCompactionNext(continuity.previousNext, continuity.task)) {
@@ -2494,6 +2496,9 @@ function compactOutputLimited(response, meta) {
 }
 
 function finalizeCompactionText(candidate, recovery, outputLimitHit, continuity) {
+  const clean = value => String(value || "").replace(/(?:^|\n)[ \t]*(?:token target\s*[:\d]|my draft (?:is|has)|let me (?:write|draft|expand|flesh out|summarize|think)|i (?:need|should) (?:write|produce|draft|expand) (?:the |a |this )?(?:summary|checkpoint)|целевой объ[её]м\s*[:\d]|мне нужно (?:написать|составить) (?:сводку|резюме))[\s\S]*?(?=\n## |$)/giu, "").trim();
+  candidate = clean(candidate);
+  recovery = clean(recovery);
   const base = isValidCompactionText(candidate) && !outputLimitHit
     ? candidate
     : repairCompactionText(candidate, recovery, outputLimitHit);
@@ -2503,6 +2508,16 @@ function finalizeCompactionText(candidate, recovery, outputLimitHit, continuity)
 function compactionCandidateText(text) {
   const value = String(text || "").trim();
   return checkpointSummaryText(value) || value;
+}
+
+function structuredCheckpoint(output, ...reasoning) {
+  const visible = compactionCandidateText(output);
+  if (isValidCompactionText(visible)) return visible;
+  const structured = reasoning.map(compactionCandidateText).filter(t => {
+    const metrics = compactionTextMetrics(t);
+    return metrics.prefix && metrics.ordered && !metrics.forbidden && metrics.present === COMPACTION_REQUIRED_HEADINGS.length;
+  });
+  return bestCompactionCandidate(visible, ...structured);
 }
 
 function bestCompactionCandidate(...values) {
@@ -4040,6 +4055,7 @@ function hasProgressWording(t) {
   // Catch short mid-turn progress messages that open with a brief status observation
   // and immediately announce the next active tool action (e.g. "Дерево чисто. Пробую применить..."
   // or "Конфликт в draw.rs один ... Беру stash (theirs) — это оптимизация.").
+  if (/(?:^|[.!?]\s+|\n)\s*(?:сейчас\s+|далее\s+|теперь\s+)?(?:исправляю|исправлю|доделаю|дорабатываю|перерабатываю|вношу правки|добавляю|обновляю|переделываю|продолжаю работу|i(?:'m| am) (?:fixing|implementing|updating))(?=[:\s,.!]|$)/iu.test(t)) return true;
   return t.length <= 450 &&
     /(?:^|[.!?]\s+|\n)\s*(?:теперь\s+|далее\s+|сейчас\s+|поэтому\s+|затем\s+|тогда\s+|значит\s+)?(?<!\bне\s)(?:пробую|попробую|пытаюсь|попытаюсь|применяю|применю|проверяю|проверю|запускаю|запущу|перехожу\s+к|продолжаю|продолжу|сравниваю|сравню|изолирую|вытаскиваю|вытащу|посмотрю|прочитаю|изучу|соберу|перезапущу|беру|возьму|выбираю|выберу|оставляю|оставлю|принимаю|приму|использую|разрешаю|разрешу|правлю|поправлю|редактирую|меняю|изменю|обновлю|добавлю|удалю|уберу|перенесу|let\s+me|i['’]ll|i\s+will|trying\s+to)(?=$|[^\p{L}\p{N}_])/iu.test(t);
 }
@@ -4053,6 +4069,7 @@ function looksLikeInterruptedOrWaitingForInput(text) {
 function looksLikeTaskCompletion(text) {
   const t = String(text || "").trim();
   if (!t || t.length < 10) return false;
+  if (hasProgressWording(t) && /(?:^|[.!?]\s+|\n)\s*(?:исправляю|дорабатываю|перерабатываю|вношу правки|добавляю|переделываю|продолжаю работу|i(?:'m| am) (?:fixing|implementing|updating))(?=[:\s,.!]|$)[^.?!]*[.!]?$/iu.test(t)) return false;
   // Clear completion patterns: summary headings, checks, git pushes, final statements
   if (/(?:задач\w*\s+выполнен|готов[оа]|всё\s+исправлен|тестирован\w*\s+завершен|все\s+тесты\s+пройдены|успешно\s+(?:проверен|выполнен|исправлен|завершен)|что\s+было\s+сделано|итоги?|результаты?|сводка|task\s+completed|all\s+tests?\s+pass|successfully\s+(?:verified|completed|fixed)|summary|changes\s+made|what\s+changed|work\s+completed|✅|🎉)/i.test(t)) {
     return true;
@@ -4289,7 +4306,7 @@ function validPlan(plan) {
 function rejectedPlan(result) {
   if (!result) return false;
   const out = toolOutputText(result);
-  return ["fail", "pending"].includes(toolStatus(out)) || /(?:^Error:|tool call failed|requires approval|"isError"\s*:\s*true|Provide 1-64 steps)/im.test(out);
+  return ["fail", "pending"].includes(toolStatus(out)) || /(?:^Error:|unsupported call:|tool call failed|requires approval|"isError"\s*:\s*true|Provide 1-64 steps)/im.test(out);
 }
 
 function deliveryPlan(scope) {
@@ -4337,9 +4354,14 @@ function applyDeliveryPolicy(body, maps, scope) {
   const plan = deliveryPlan(scope);
   const next = plan.find(s => s.status === "in_progress") || plan.find(s => s.status === "pending");
   const explicit = next && /(?:субагент|sub[- ]?agent|независимая проверка|independent review)/iu.test(next.step);
-  const ready = scope.large && plan.length && !next && (proof.includes("tests") || proof.includes("observed"));
+  const last = scope.turn.findLast(x => x.type === "function_call" || x.type === "custom_tool_call");
+  const milestone = /^(?:mcp__task_plan__)?update_plan$/.test(last?.name || "");
+  const ready = scope.large && (proof.includes("tests") || proof.includes("observed")) &&
+    !proof.some(p => /^(?:failed-|running-|review-failed)/.test(p));
+  if (userPausedTask(body) || scope.readOnly || proof.includes("review-failed")) return;
   if (!(explicit || ready) || !proof.includes("edit")) return;
-  if (!/^(?:mcp__task_plan__)?update_plan$/.test(scope.turn.findLast(x => x.type === "function_call")?.name || "")) return;
+  if (!milestone && (!ready || !/^(?:exec_command|shell_command|write_stdin|run_tests|test_runner|run_js|evaluate|view_image|take_screenshot|browser_take_screenshot)$/.test(last?.name?.split("__").at(-1) || ""))) return;
+  body.input.push({type:"message",role:"user",content:[{type:"input_text",text:"Delegate one read-only coverage review now. Send the original requirements and exact changed files. Ask which requirements lack implementation or evidence, including work omitted from the plan. No edits or nested delegation. Verify findings, finish real gaps and close the reviewer."}]});
   body.tool_choice = { type: "function", name: spawn, function: { name: spawn } };
   diag("WORKFLOW independent review at plan milestone");
 }
@@ -4371,7 +4393,7 @@ const outcomeEvidence = {
 };
 
 function briefParts(text) {
-  const clean = primaryTaskText(text).replace(/\s+/g, " ").trim();
+  const clean = primaryTaskText(text).replace(/\s+/g, " ").trim().replace(/^(?:ну|вот|слушай|короче|так|ок)[, ]+/iu, "");
   const numbered = clean.split(/(?:^|\s)\d{1,2}[.)]\s+/u);
   const parts = numbered.length > 2 ? numbered.slice(1) : clean.split(/[,;]\s+|[.!]\s+(?=[А-ЯA-Z])/u).filter(s =>
     !/^(?:без .+|without .+|ничего не (?:изменилось|поменялось)|(?:так )?доведи(?: пожалуйста)?(?: работу)? до конца|именно это хочу .+|а не .+|котор(?:ая|ые|ый) .+|nothing changed|finish the job)$/iu.test(s.trim()));
@@ -4554,6 +4576,8 @@ function acceptanceHint(scope, feedback) {
   if (!scope.large && !retry && !finishBrief.test(scope.request)) return "";
   const parts = briefParts(scope.request);
   return [
+    "Preserve the exact meaning of ambiguous requests. Check project conventions first. Ask only when different interpretations materially change the result. Never invent additional restrictions.",
+    "When planning, group related requirements but include every independent outcome and its observable check. An example is not the scope. A disputed existing implementation must be tested against the correction. Never move a requested item to optional follow-up without authorization.",
     "Delivery audit: keep the original scope even if a shorter plan or checkpoint claims completion. For each requested outcome record the change, a direct check and its result. Respect exclusions. No token edits.",
     parts.length >= 3 ? parts.map((p, i) => "R" + (i + 1) + " " + memorySanitize(p, 96)).join(" | ").slice(0, 1200) : "",
     retry ? "Prior outcome disputed. Reproduce the mismatch first, compare before and after, change the approach if it failed. Do not just defend the prior solution. Ask about a consequential unresolved preference." : "",
@@ -4574,7 +4598,12 @@ function deliveryScope(body) {
   const replacesPreview = substantiveCorrection(request) && previewRequest(items.slice(0, Math.max(0, index))
     .filter(isUserMessageItem).map(item => messageContentText(item.content).trim())
     .findLast(text => text && !isUserControlEnvelope(text) && !isContinuationOnlyUserUpdate(text)) || previousCheckpointTask(body));
-  const readOnly = !primary.trim() || /^(?:(?:просто|только)\s+)?(?:проверь|посмотри|изучи|глянь|проанализируй|объясни|расскажи|покажи|inspect|diagnose|review|analyse|analyze|explain)(?=[\s,.:]|$)/iu.test(primary) && !/(?:исправь|почини|доделай|реализуй|внеси|поменяй|устрани|обнови|доведи|доработай|\b(?:fix|implement|edit|repair|update)\b)/iu.test(primary) || /(?:\?\s*$|^(?:стоп|погоди|пауза|расскажи|объясни|почему|только\s+проверь|что\s+осталось|проведи аудит|(?:только )?(?:составь|предложи|напиши) план|what|why|explain|review only)|ничего\s+не\s+(?:делай|меняй)|пока\s+не\s+меняй|только план|без изменений|не запускай команды|без инструментов|не используй инструменты|только\s+отч[её]т|никаких правок|без (?:правок|редактирования файлов)|не вноси изменени|read[- ]only (?:review|audit|проверк)|do not edit|no edits)/iu.test(primary);
+  const conversational = /(?:^|[\s,])(?:можешь|можете|давай(?:те)?|надо|нужно|хочу|прошу|хотелось бы)\s+(?:мне\s+|нам\s+|тут\s+|пожалуйста[,\s]+|ты\s+)?(?:сделать|сделаешь|сделаем|улучшить|добавить|починить|исправить|обновить|реализовать|внедрить|доработать|переделать|переписать|настроить|переработать|перерисовать|оптимизировать|заменить|создать|разработать|перенести)(?=\s|[,.:!?]|$)|(?:^|[,;.!]\s*)(?:вс[её]\s+)?(?:делаем|реализуем|переделываем|созда[её]м|рендерим|переписываем|меняем|добавляем|переносим|внедряем|дорабатываем)\s+(?!ли\s)|\b(?:can|could|would) you (?:please )?(?:make|improve|change|replace|rewrite|repair)\b/iu.test(primary) &&
+    !/^(?:как\s|расскажи|объясни|почему|можно ли|ты (?:вообще )?умеешь|how (?:to|can)|explain|what if)|(?:без правок|только ответь|пока не делай|пока просто|не приступай|не начинай|just asking|don't start|answer only)/iu.test(primary);
+  const challenge = /(?:^|[\n ])(?:т\.?\s*е\.?|то есть|ты (?:правда|точно)|so you|did you really)\s/iu.test(request) &&
+    /(?:уже результат|за (?:пару|несколько) минут|даже не|ничего не|не вижу|снова|опять|ещ[её] (?:много|куча)|still missing|already done in)/iu.test(request);
+  const direct = (conversational || challenge) && !/(?:возможно ли|вообще возможно|можешь ли|умеешь ли|просто вопрос|is (?:that|this|it) possible|are you able)/iu.test(primary);
+  const readOnly = !primary.trim() || (!direct && /\?\s*$/.test(primary)) || /^(?:(?:просто|только)\s+)?(?:проверь|посмотри|изучи|глянь|проанализируй|объясни|расскажи|покажи|inspect|diagnose|review|analyse|analyze|explain)(?=[\s,.:]|$)/iu.test(primary) && !/(?:исправь|почини|доделай|реализуй|внеси|поменяй|устрани|обнови|доведи|доработай|\b(?:fix|implement|edit|repair|update)\b)/iu.test(primary) || /(?:^(?:стоп|погоди|пауза|расскажи|объясни|почему|только\s+проверь|что\s+осталось|проведи аудит|(?:только )?(?:составь|предложи|напиши) план|what|why|explain|review only)|ничего\s+не\s+(?:делай|меняй)|пока\s+не\s+меняй|только план|без изменений|не запускай команды|без инструментов|не используй инструменты|только\s+отч[её]т|никаких правок|без (?:правок|редактирования файлов)|не вноси изменени|read[- ]only (?:review|audit|проверк)|do not edit|no edits)/iu.test(primary);
   if (!readOnly && !replacesPreview && (index < 0 || isContinuationOnlyUserUpdate(request) && !isTemporaryInterruption(request))) {
     const root = items.slice(0, Math.max(0, index)).findLastIndex(item => isUserMessageItem(item) &&
       !isUserControlEnvelope(messageContentText(item.content)) && !isContinuationOnlyUserUpdate(messageContentText(item.content)));
@@ -4587,9 +4616,11 @@ function deliveryScope(body) {
     }
   }
   const attachment = /files pasted by the user/i.test(request);
-  const correction = !readOnly && (rejectedResult.test(request.slice(0, 300)) || /(?:^|\n)\s*(?:(?:задача|работа|проблема)\s+(?:вс[её]\s+ещ[её]\s+)?не\s+(?:выполнена|сделана|решена|завершена)|(?:это\s+)?(?:до сих пор|вс[её] ещ[её]) не работает|(?:the )?(?:task|work|issue) (?:is )?(?:still )?(?:not (?:done|complete|fixed|resolved)|incomplete)|still (?:broken|not working))(?=[\s.:!,]|$)/iu.test(request));
-  const implementation = !readOnly && (correction || attachment || finishBrief.test(request) || /(?:сделай|реализуй|переделай|исправь|доделай|продолжай|выполни|перерисуй|оптимизируй|внедри|перепиши|я\s+(?:же\s+)?просил|полная переработка|создай|добавь|почини|обнови|настрой|разработай|\b(?:implement|build|create|add|fix|refactor|update|redesign|optimize|finish)\b)/iu.test(request));
-  const large = implementation && (attachment || finishBrief.test(request) || (correction || request.length >= 100 || /(?:сделай|реализуй|создай|внедри|implement|create|build)/iu.test(request)) && briefParts(request).length >= 3 || /(?:полностью|целиком|все\s+(?:пункты|этапы)|по всем пунктам|весь\s+визуал|end.to.end|all steps)/iu.test(request) ||
+  const correction = !readOnly && (challenge || rejectedResult.test(request.slice(0, 300)) || /(?:^|\n)\s*(?:(?:задача|работа|проблема)\s+(?:вс[её]\s+ещ[её]\s+)?не\s+(?:выполнена|сделана|решена|завершена)|(?:это\s+)?(?:до сих пор|вс[её] ещ[её]) не работает|(?:the )?(?:task|work|issue) (?:is )?(?:still )?(?:not (?:done|complete|fixed|resolved)|incomplete)|still (?:broken|not working))(?=[\s.:!,]|$)/iu.test(request));
+  const implementation = !readOnly && (correction || conversational || /(?:^|\s)(?:доработай|переработай|улучши|замени|перенеси|настроим|собери|перепишем|обновим|добавим|сделаем|улучшим|переработаем|improve|replace|rewrite|repair)(?=\s|[,.!]|$)/iu.test(primary) || attachment || finishBrief.test(request) || /(?:сделай|реализуй|переделай|исправь|доделай|продолжай|выполни|перерисуй|оптимизируй|внедри|перепиши|я\s+(?:же\s+)?просил|полная переработка|создай|добавь|почини|обнови|настрой|разработай|\b(?:implement|build|create|add|fix|refactor|update|redesign|optimize|finish)\b)/iu.test(request));
+  const large = implementation && (attachment || finishBrief.test(request) ||
+    (conversational || correction || /(?:улучши|переработай|переделай|добавь|исправь|доработай|почини|improve|replace|rewrite|repair|fix|add)/iu.test(primary)) && (briefParts(request).length >= 3 || deliveryAreas(request).length >= 2 ||
+      /(?:\sи\s|\sand\s).{1,100}(?:\sи\s|\sand\s)|(?:ко? )?всей (?:игре|системе|программе)|whole (?:app|project)/iu.test(primary)) || (correction || request.length >= 100 || /(?:сделай|реализуй|создай|внедри|implement|create|build)/iu.test(request)) && briefParts(request).length >= 3 || /(?:полностью|целиком|все\s+(?:пункты|этапы)|по всем пунктам|весь\s+визуал|end.to.end|all steps)/iu.test(request) ||
     (request.match(/(?:^|\s)\d+[.)]\s/g) || []).length >= 3);
   const priorProof = index < 0 ? checkpointProof(sections.get("STATE SNAPSHOT")) : [];
   const accepted = index < 0 ? (sections.get("STATE SNAPSHOT") || "").match(/^- OUTCOME CHECKS: (.+)$/m)?.[1].split(",").filter(x => Object.hasOwn(outcomeAreas, x) || /^checked=[0-9a-f]{24}$/.test(x) || /^used=[a-z][\w-]{0,80}$/i.test(x)) : [];
@@ -5864,8 +5895,8 @@ class SseTranslator {
       const outputLimitHit = limited || (this.requestMeta.isCompaction &&
         (usage?.output_tokens || 0) >= COMPACT_MAX_OUTPUT_TOKENS);
       const outputCandidate = compactionCandidateText(this.text || (limited ? responseTextFromObject(evt.response) : ""));
-      const reasoningCandidate = bestCompactionCandidate(this.reasoningText, reasoningTextFromObject(evt.response));
-      const compactCandidate = isValidCompactionText(outputCandidate) ? outputCandidate : bestCompactionCandidate(reasoningCandidate, outputCandidate);
+      const compactCandidate = this.requestMeta.isCompaction
+        ? structuredCheckpoint(outputCandidate, this.reasoningText, reasoningTextFromObject(evt.response)) : "";
       if (this.requestMeta.isCompaction) {
         const recovery = this.requestMeta.recoverySummary || buildCompactionRecoverySummary(null);
         const finalized = finalizeCompactionText(compactCandidate, recovery, outputLimitHit, this.requestMeta.compactionContinuity);
@@ -6779,9 +6810,7 @@ function createServer() {
                   const limited = compactOutputLimited(compactResponse, requestMeta);
                   if (requestMeta.isCompaction && (limited || (requestMeta.checkpointPath && !["failed", "incomplete"].includes(compactResponse?.status)))) {
                     const outputLimitHit = limited || (usage?.output_tokens || 0) >= COMPACT_MAX_OUTPUT_TOKENS;
-                    const candidate = isValidCompactionText(compactionCandidateText(responseText))
-                      ? compactionCandidateText(responseText)
-                      : bestCompactionCandidate(reasoningTextFromObject(obj), responseText);
+                    const candidate = structuredCheckpoint(responseText, reasoningTextFromObject(obj));
                     const compactText = finalizeCompactionText(candidate, requestMeta.recoverySummary, outputLimitHit, requestMeta.compactionContinuity);
                     if (limited) {
                       compactResponse.status = "completed";

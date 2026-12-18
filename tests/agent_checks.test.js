@@ -15,7 +15,7 @@ proxy.paths = Module._nodeModulePaths(path.dirname(filename));
 process.argv.push("--selftest");
 process.env.CODEX_MEMORY_ENABLED = "0";
 process.env.LLAMA_UPSTREAM = "http://127.0.0.1:1";
-proxy._compile(source.slice(0, end) + "module.exports={completionProof,checkpointProof,prepareRequest,unfinishedDelivery,qualifyCompletionClaims,SseTranslator,recoverReviewerWait,recoverSoloCall}", filename);
+proxy._compile(source.slice(0, end) + "module.exports={completionProof,checkpointProof,prepareRequest,unfinishedDelivery,qualifyCompletionClaims,SseTranslator,recoverReviewerWait,recoverSoloCall,deliveryScope,deliveryPlan,needsScopedContinuation,structuredCheckpoint,finalizeCompactionText}", filename);
 const { completionProof, checkpointProof, prepareRequest, unfinishedDelivery, qualifyCompletionClaims } = proxy.exports;
 const user = content => ({ role: "user", content });
 test("malformed text cannot supply an agent id, replay a shell call or bypass a stop", () => {
@@ -229,5 +229,46 @@ test("512 histories with independent runners, statuses, async polling and compac
     assert.equal(proof.includes("tests"),!(mask & 6),JSON.stringify({cmd,output,mask,proof}));
     assert.equal(proof.includes("failed-tests"),!!(mask & 6));
     assert.ok(completionProof(pair(cmd,ok),proof).includes("tests"));
+  }
+});
+
+test("conversational implementation, corrections, status and explicit limits",()=>{
+  const {deliveryScope,deliveryPlan,needsScopedContinuation,structuredCheckpoint,finalizeCompactionText}=proxy.exports;
+  const planner={type:"function",name:"update_plan",parameters:{type:"object",properties:{}}};
+  const source=text=>({input:[user(text)],tools:[planner]});
+  const requests=[
+    "вот, делаем все сами, карта, объекты, персонажи, оружие, анимации, физика, звуки, все рендерим сами через наши инструменты",
+    "ты можешь сделать менее топорные анимации и физику, а то персонаж почти не двигается и так вся анимация",
+    "Ты можешь сделать нормальный экспорт, импорт и валидацию, тесты тоже нужны?",
+    "т.е ты абсолютно все сделал, звук переработал, объекты переделал? тут работы много а ты за несколько минут уже результат",
+    "улучши мой сканер, чтобы сеть не нагружалась, скорость была быстрая, устройства все находил",
+    "можешь переделать импорт, очередь, отчеты, а то щас половина криво работает",
+    "can you make the import reliable, deduplicate rows, add a report and test all three?"
+  ];
+  for (const text of requests) {
+    const body=source(text);
+    assert.ok(deliveryScope(body).large,text);
+    assert.equal(prepareRequest(body).body.tool_choice?.name,"update_plan",text);
+  }
+  for(const text of ["а что ты сделал?","можешь ли ты вообще сделать отчет, график, тесты?",
+    "просто посмотри, ничего не меняй","объясни как переделать импорт, вывод, отчеты",
+    "добавь одну точку","сделай импорт, очередь, сверку, без плана","why is this broken?","погоди, пока не трогай"]) {
+    assert.notEqual(prepareRequest(source(text)).body.tool_choice?.name,"update_plan",text);
+  }
+  const b=source(requests[0]);
+  assert.ok(needsScopedContinuation("Аудит подтверждён. Осталась одна проблема. Исправляю: меняю формат данных.",b));
+  assert.ok(needsScopedContinuation("Результаты получены. Исправляю: пересчёт сумм.",b));
+  assert.ok(!needsScopedContinuation("Блокер: нет доступа к серверу.",b));
+  assert.ok(!needsScopedContinuation("Исправляю: перенос. Какой формат выбрать?",b));
+  const rejected=[{type:"function_call",name:"update_plan",call_id:"p",arguments:JSON.stringify({plan:[{step:"x",status:"in_progress"}]})},
+    {type:"function_call_output",call_id:"p",output:"unsupported call: mcp__task_planupdate_plan"}];
+  assert.equal(deliveryPlan({...deliveryScope(b),turn:rejected}).length,0);
+  assert.equal(structuredCheckpoint("","unstructured draft only"),"");
+  const headings=["CURRENT TASK","WORK COMPLETED","DECISIONS AND CONSTRAINTS","STATE SNAPSHOT","OPEN ISSUES","PARKED TASKS","NEXT ACTION"];
+  let summary="# CONTEXT CHECKPOINT SUMMARY\n\n"+headings.map(h=>"## "+h+"\n\n- Проверить импорт и сверить результат.").join("\n\n");
+  for(let i=0;i<3;i++){
+    summary=finalizeCompactionText(summary+"\nToken target 1400-2600. My draft is too short.\nLet me write it fully in Russian.",summary,true);
+    assert.doesNotMatch(summary,/Token target|My draft|Let me write/);
+    assert.match(summary,/NEXT ACTION\n\n- Проверить импорт/);
   }
 });
