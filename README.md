@@ -317,6 +317,16 @@ node set_context_size.js --status
 
 See the generated `env.cmd` or `env.sh` for the complete selected profile.
 
+## What's new in v2.2.0
+
+- Multi-part Russian and English briefs get a numbered checklist. The agent tracks pasted text attachments, amendments, cancellations and pending checks across compactions and restarts.
+- Send `Resume the main task` after a side request. Recovery is scoped to the current thread and working directory. When multiple tasks match, the agent asks you to choose before running tools.
+- With `--subagents` and delegation allowed, a read-only reviewer checks the original brief against the changes and test results. Missing, repeated or conflicting evidence can reopen a requirement.
+- Broad replacements require a comparison and a functional check. For resource or provider switches, the agent asks for runtime evidence that the application actually used the intended source. A passing build alone cannot establish that.
+- The proxy checks individual PowerShell test exit markers and can request a recheck after corrections. Review quality still depends on the tests and the model.
+
+Tested on Windows with Codex core `0.177.1` and portable extension `openai.chatgpt-26.825.51511`. Compatibility with other versions is not guaranteed.
+
 ## What's new in v2.1.0
 
 - If the model prints a tool call as text, the proxy discards it and requests a native call. A final streaming retry includes the next open plan step and missing checks.

@@ -18,6 +18,12 @@ class InstallerTests(unittest.TestCase):
             profile, "Russian", effort, levels, thinking, budgets, ["text"],
         )
 
+    def test_release_versions_match(self):
+        root = Path(install.__file__).parent
+        version = json.loads((root / "package.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(install.VERSION, version)
+        self.assertIn(f'const VERSION = "{version}";', (root / "proxy.js").read_text(encoding="utf-8"))
+
     def test_exact_effective_context(self):
         advertised = install.advertised_for_exact_effective(120000, 95)
         self.assertEqual(advertised, 126316)

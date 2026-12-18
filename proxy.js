@@ -37,7 +37,7 @@ const { LessonBook, inspect: inspectLessons, hash: lessonHash, checkKey, suiteCo
 const { skillRoute, registryCandidates, discoverSkill } = require("./skill_registry");
 const getLocalSkillCatalog = createSkillCatalog(process.env.CODEX_HOME || __dirname);
 
-const VERSION = "2.1.0";
+const VERSION = "2.2.0";
 const SELFTEST_MODE = process.argv.includes("--selftest");
 
 const HOST = process.env.CODEX_PROXY_HOST || "127.0.0.1";
