@@ -255,6 +255,9 @@ test("conversational implementation, corrections, status and explicit limits",()
     "добавь одну точку","сделай импорт, очередь, сверку, без плана","why is this broken?","погоди, пока не трогай"]) {
     assert.notEqual(prepareRequest(source(text)).body.tool_choice?.name,"update_plan",text);
   }
+  const review = source("Ты — read-only ревьюер. НЕ редактируй файлы. Исходная задача: добавь очередь, отмену, размер и тесты.");
+  assert.ok(deliveryScope(review).readOnly);
+  assert.notEqual(prepareRequest(review).body.tool_choice?.name,"update_plan");
   const b=source(requests[0]);
   assert.ok(needsScopedContinuation("Аудит подтверждён. Осталась одна проблема. Исправляю: меняю формат данных.",b));
   assert.ok(needsScopedContinuation("Результаты получены. Исправляю: пересчёт сумм.",b));
