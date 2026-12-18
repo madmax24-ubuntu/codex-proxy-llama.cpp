@@ -42,6 +42,8 @@ For multi-part implementation tasks in a tool-enabled Codex thread, the proxy ke
 
 The plan can change order without deleting requirements. Use `Cancel R3` to remove that item explicitly. With `--subagents` and delegation allowed, the proxy requests a read-only check by ID before accepting completion. A failed or missing check keeps the item open. The proxy limits retries and reports unresolved items. Without a reviewer it requests local evidence instead. Grouping and review can miss details, so inspect the result for important tasks.
 
+The reviewer receives a short chronological record of successful edits and selected checks. The proxy waits for its assigned reviewer, validates requirement IDs and limits repeated reviews of the same revision. If the assigned reviewer closes without a verdict, the proxy reports the missing review.
+
 ## Tested models and Codex versions
 
 | Tested configuration | Context window |

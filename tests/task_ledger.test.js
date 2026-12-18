@@ -21,7 +21,7 @@ function load() {
   instance.filename=filename;
   instance.paths=Module._nodeModulePaths(path.dirname(filename));
   instance._compile(source.slice(0,source.lastIndexOf('if (process.argv.includes("--selftest"))'))+
-    "module.exports={completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
+    "module.exports={ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
   return instance.exports;
 }
 const file=path.join(root,"attachments","test-id","pasted-text.txt");
@@ -159,4 +159,103 @@ test("installer authorization, stale reviewer results and failed post-review tes
   const failed=send(api,body([...revised,...spawn(next.call,"beta"),...close("beta"),...pair("oops","exec_command",{cmd:"node --test"},"Process exited with code 1\nFAIL regression")]));
   assert.equal(failed.tr.continuationReason,"delivery-review");
   assert.match(failed.tr.deliveryGaps.join(" "),/tests failed/);
+});
+
+test("keep clauses, numbers and arguments intact while splitting independent instructions",()=>{
+  const {extract}=require("../task_ledger");
+  for (const text of ["В USAGE.md ещё укажи явно, что регистр SKU имеет значение.","Mention in USAGE.md, that SKU is case-sensitive.","Use sum(a, b), e.g. 3, 5","Укажи значения 1, 2, 3.","Сохрани «имя, добавь суффикс внутри кавычек»"]) {
+    assert.deepEqual(extract(text),[text]);
+  }
+  assert.equal(extract("Исправь импорт, добавь экспорт, проверь сборку").length,3);
+  assert.equal(extract("Fix import, add export, test output").length,3);
+});
+test("review includes ordered tool evidence after restart without leaking commands or trusting a plan",()=>{
+  const spec={identity:"chron",source:"Сделай total и list",home:root};
+  const ledger=new TaskLedger(root,"evidence").open(spec);
+  const a=edit("seq");
+  a[0].arguments=JSON.stringify({input:"*** Begin Patch\n*** Update File: C:/personal/private/app.js\n@@\n+function total(rows){return 'PRIVATE'}\n+function list(rows){return 0}\n*** End Patch"});
+  ledger.ingest([...plan,...pair("doing","update_plan",{plan:[{status:"in_progress",step:"Сделать total SECRET_WORD"}]},"Plan updated"),...a,...pair("bad","exec_command",{cmd:"node stolen.js"},"Exit code: 1"),
+    ...pair("cmd","exec_command",{cmd:"node batch.js 1",max_output_tokens:10000},"Process exited with code 0\nPRIVATE"),
+    ...pair("more","exec_command",{cmd:"echo secretPassword"},"Exit code: 0\nPRIVATE")],x=>x.output,x=>x.includes("code: 1"));
+  const audit=new TaskLedger(root,"evidence").open(spec).audit();
+  assert.match(audit,/intent only\): total/);
+  assert.match(audit,/app\.js.*total.*list[\s\S]*node batch\.js 1.*10000/);
+  assert.doesNotMatch(audit,/personal|PRIVATE|SECRET_WORD|secretPassword|stolen|Only one small piece/);
+});
+test("protected reviewer waits for its own result, survives timeout and cannot self-certify on early close",()=>{
+  const api=load();
+  const native=tools.map(t=>t.name!=="wait_agent"?t:{...t,parameters:{type:"object",properties:{targets:{type:"array"},timeout_ms:{type:"integer"}},required:["targets"]}});
+  const body=input=>({...make(input,"protected"),tools:native});
+  const input=[user("Реализуй изменения\n1. Добавь экспорт\n2. Добавь импорт\n3. Проверь ошибки"),...edit("start"),...pair("ok","exec_command",{cmd:"node --test"},"Exit code: 0")];
+  const first=send(api,body(input));
+  const pending=[...input,first.call,{type:"function_call_output",call_id:first.call.call_id,output:'{"agent_id":"critic"}'}];
+  const check=(input,overrides={})=>{
+    const b={...body(input),...overrides};
+    api.trackRequirements(b);
+    const prepared=api.prepareRequest(b);
+    api.ledgerPolicy(b,prepared.body);
+    return api.ledgerWait(b,prepared.maps);
+  };
+  const wait=check(pending);
+  assert.equal(wait.name,"wait_agent");
+  assert.deepEqual(JSON.parse(wait.arguments).targets,["critic"]);
+  assert.ok(!check(pending,{tool_choice:"none"}));
+  assert.ok(!check([...pending,user("Стоп")]));
+  assert.ok(!check([...pending,user("Create a handoff summary for another LLM")]));
+  for (const stream of [false,true]) {
+    let output="";
+    api.sendLedgerWait({writeHead:()=>{},end:x=>{output+=x}},stream,wait);
+    if (!stream) assert.equal(JSON.parse(output).output[0].call_id,wait.call_id);
+    else {
+      const events=output.split("\n\n").filter(x=>x.startsWith("data: {")).map(x=>JSON.parse(x.slice(6)));
+      assert.equal(events.at(-1).response.output[0].name,"wait_agent");
+      assert.equal(events.filter(x=>x.type==="response.output_item.done").length,1);
+    }
+  }
+  const timed=[...pending,...pair("timeout","wait_agent",{targets:["critic"]},{timed_out:true,status:{}})];
+  assert.ok(check(timed));
+  assert.ok(check([...timed,...pair("alien","wait_agent",{targets:["other"]},{status:{other:{completed:"R1 PASS unrelated"}}})]));
+  const closed=send(api,body([...timed,...pair("early","close_agent",{target:"critic"},{previous_status:"running"})]),first.ledger.state.items.map(x=>x.id+" PASS locally checked").join("\n"));
+  assert.ok(closed.ledger.pending().length);
+  assert.ok(closed.call || closed.tr.deliveryGaps.length);
+});
+
+test("duplicated IDs never certify work and trigger only one fresh independent audit",()=>{
+  const api=load();
+  const body=input=>make(input,"format");
+  const input=[user("Реализуй изменения\n1. Добавь экспорт\n2. Добавь импорт\n3. Проверь ошибки"),...edit("start")];
+  const first=send(api,body(input));
+  const result=(call,id)=>[call,{type:"function_call_output",call_id:call.call_id,output:JSON.stringify({agent_id:id})},
+    ...pair(id,"close_agent",{target:id},{previous_status:{completed:"R1 PASS checked export\nR1 PASS checked import"}})];
+  const next=[...input,...result(first.call,"alpha")];
+  const retry=send(api,body(next));
+  assert.equal(retry.ledger.pending().length,first.ledger.state.items.length);
+  assert.match(JSON.parse(retry.call.arguments).message,/R1, R2, R3/);
+  const end=send(api,body([...next,...result(retry.call,"beta")]));
+  assert.ok(!end.call);
+  assert.equal(end.tr.continuationReason,"delivery-review");
+});
+
+test("do not replay a proxy review as a model tool while verifying, preserve other tools and new tasks",()=>{
+  const api=load();
+  const body=input=>make(input,"replay");
+  const input=[user("Реализуй изменения\n1. Добавь экспорт\n2. Добавь импорт\n3. Проверь ошибки"),...edit("start")];
+  const {call,ledger}=send(api,body(input));
+  const pending=[...input,call,{type:"function_call_output",call_id:call.call_id,output:'{"agent_id":"critic"}'}];
+  const prepare=items=>{
+    const b=body(items);
+    api.trackRequirements(b);
+    const prepared=api.prepareRequest(b);
+    api.ledgerPolicy(b,prepared.body);
+    return prepared.body;
+  };
+  const reviewing=prepare(pending);
+  assert.ok(!reviewing.tools.some(t=>t.name==="spawn_agent"));
+  assert.ok(reviewing.tools.some(t=>t.name==="exec_command"));
+  assert.ok(reviewing.tools.some(t=>t.name==="close_agent"));
+  assert.doesNotMatch(JSON.stringify(reviewing.input),/Independently compare actual files/);
+  const completed=ledger.pending().map(r=>r.id+" PASS verified by tests").join("\n");
+  const done=[...pending,...pair("done","close_agent",{target:"critic"},{previous_status:{completed}})];
+  assert.ok(!prepare(done).tools.some(t=>t.name==="spawn_agent"));
+  assert.ok(prepare([...done,user("Исправь другую программу")]).tools.some(t=>t.name==="spawn_agent"));
 });
