@@ -6,7 +6,7 @@
   "license": "MIT",
   "scripts": {
     "start": "node proxy.js",
-    "test": "node proxy.js --selftest && node --test tests/agent_checks.test.js tests/technical_lessons.test.js tests/project_continuity.test.js && node tests/test_upstream_retry.js && node tests/test_downstream_heartbeat.js && node tests/test_mcp_supervisor.js"
+    "test": "node proxy.js --selftest && node --test tests/task_ledger.test.js tests/agent_checks.test.js tests/technical_lessons.test.js tests/project_continuity.test.js && node tests/test_upstream_retry.js && node tests/test_downstream_heartbeat.js && node tests/test_mcp_supervisor.js"
   },
   "engines": {
     "node": ">=18"

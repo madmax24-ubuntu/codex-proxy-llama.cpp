@@ -36,6 +36,12 @@ The Node.js proxy runs between Codex and a local or remote llama.cpp server. It 
 - Use `--windows-mxc` for Workspace permissions with MXC on compatible Windows builds. Codex manages the sandbox.
 - Set `CODEX_REMOTE_SKILL_LOOKUP=1` to enable remote lookup or `CODEX_PROMPT_HINTS=0` to disable task hints. Hint selection is heuristic. Cache reuse depends on the shared prompt prefix and server resources.
 
+## Requirement tracking
+
+For multi-part implementation tasks in a tool-enabled Codex thread, the proxy keeps the original brief, follow-ups and evidence in `checkpoints/requirements/`. These local files can contain private text even when episodic memory is off. Keep them out of source control. The proxy reads pasted UTF-8 text files under `CODEX_HOME/attachments/<id>/` up to 1 MiB each (TXT, Markdown, JSON, CSV, RST and LOG). It does not interpret images or PDFs as text.
+
+The plan can change order without deleting requirements. Use `Cancel R3` to remove that item explicitly. With `--subagents` and delegation allowed, the proxy requests a read-only check by ID before accepting completion. A failed or missing check keeps the item open. The proxy limits retries and reports unresolved items. Without a reviewer it requests local evidence instead. Grouping and review can miss details, so inspect the result for important tasks.
+
 ## Tested models and Codex versions
 
 | Tested configuration | Context window |
