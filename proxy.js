@@ -1518,6 +1518,7 @@ function completionProof(items, previous = [], audit) {
   const checks = new Map();
   const markers = new Map();
   const trailingGit = new Set();
+  const batches = new Map();
   let agent = previous.find(value => value.startsWith("reviewer="))?.slice(9);
   for (const item of items) {
     const id = item?.call_id || item?.id;
@@ -1562,6 +1563,18 @@ function completionProof(items, previous = [], audit) {
       let command = /^(?:exec_command|shell_command)$/i.test(name) ? shellCommandText(typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments)).trim() : "";
       const beforeGit=command.replace(/(?:[ \t]*;[ \t]*git(?:\.exe)?[ \t]+(?:status[ \t]+--short|diff[ \t]+--stat)){1,2}[ \t]*;?$/i,"");
       if (beforeGit!==command) trailingGit.add(id);
+      if (suiteCommand(beforeGit) && beforeGit.includes("$LASTEXITCODE")) {
+        const parts=beforeGit.split(/\s*;\s*/);
+        if (parts.length>=4 && parts.length<=24 && parts.length%2===0) {
+          const batch=[];
+          for (let i=0;i<parts.length;i+=2) {
+            const tag=/^(?:echo|Write-Output|Write-Host)\s+"([a-z_]{1,28}exit(?:_?code)?)=\$LASTEXITCODE"$/i.exec(parts[i+1]);
+            if (!tag || /[&|\r\n]/.test(parts[i]) || !(suiteCommand(parts[i]) || /^node\s+[\w./\\-]*(?:smoke|verify|check)[\w.-]*\.m?js$/i.test(parts[i]))) break;
+            batch.push({tag:tag[1].toUpperCase(),key:checkKey(item,parts[i])});
+          }
+          if (batch.length*2===parts.length && new Set(batch.map(b=>b.tag)).size===batch.length) batches.set(id,batch);
+        }
+      }
       const marked = /^([^;&|\r\n]+?)[ \t]*;[ \t]*(?:echo|Write-Output|Write-Host)[ \t]+("?)((?:[a-z]+_)?EXIT(?:_?CODE)?)=\$LASTEXITCODE\2[ \t]*;?$/i.exec(beforeGit);
       if (marked && marked[3].length <= 32 && (suiteCommand(marked[1]) || /\bbuild\b/i.test(marked[1]))) {
         command = marked[1].trim();
@@ -1618,6 +1631,23 @@ function completionProof(items, previous = [], audit) {
       const check = compound ? "tests" : kind;
       const marker = markers.get(id);
       const exits = marker ? [...output.matchAll(new RegExp("^" + marker + "=(-?\\d+)\\s*$","gim"))] : [];
+      const batch=batches.get(id);
+      if (batch && !active && passedExit(output)) {
+        const marks=[...output.matchAll(/^([a-z_]{1,28}exit(?:_?code)?)=(-?\d+)\s*$/gim)];
+        if (marks.length===batch.length && marks.every((m,i)=>m[1].toUpperCase()===batch[i].tag)) {
+          const ok=!failedCheck(output) && marks.every(m=>m[2]==="0");
+          if (ok) {
+            for (const step of batch) proofs.delete("unresolved-tests="+step.key);
+            proofs.add("tests");
+            proofs.delete("failed-tests");
+          } else {
+            for (const [i,m] of marks.entries()) if (m[2]!=="0") proofs.add("unresolved-tests="+batch[i].key);
+            proofs.delete("tests");
+            proofs.add("failed-tests");
+          }
+          continue;
+        }
+      }
       const failure = token?.includes("-failed=") || failedCheck(output) || exits.some(m => m[1] !== "0") || (compound && /^EXIT=-?[1-9]\d*\s*$/im.test(output));
       proofs.delete(check);
       if (active) {
@@ -2416,7 +2446,7 @@ function enforceCompactionContinuity(text, continuity) {
     `- AUTHORITATIVE ACTIVE USER REQUEST: ${continuity.task}`,
     ...(continuity.earlierUpdates || []).map(update => `- EARLIER USER UPDATE: ${update}`),
     continuity.latestUpdate ? `- ${continuity.temporaryUpdate ? "TEMPORARY INTERRUPTION: выполнить не более одного раза и вернуться к основной задаче" : "LATEST USER UPDATE"}: ${continuity.latestUpdate}` : "",
-    continuity.assessment?.strong && continuity.assessment.parts.length >= 3 ? "- REQUIREMENTS: " + continuity.assessment.parts.map((part, i) => "R" + (i + 1) + " " + memorySanitize(part, 90)).join(" | ").slice(0, 1300) : "",
+    !continuity.register && continuity.assessment?.strong && continuity.assessment.parts.length >= 3 ? "- REQUIREMENTS: " + continuity.assessment.parts.map((part, i) => "R" + (i + 1) + " " + memorySanitize(part, 90)).join(" | ").slice(0, 1300) : "",
     continuity.plan.length ? `- ACTIVE PLAN:\n${continuity.plan.map(step => `  - [${step.status || "pending"}] ${memorySanitize(step.step, 1000)}`).join("\n")}` : "",
     safeGeneratedTask && !safeGeneratedTask.includes(continuity.task) ? `- COMPACTED TASK DETAILS: ${safeGeneratedTask}` : ""
   ].filter(Boolean).join("\n");
@@ -2485,7 +2515,7 @@ function enforceCompactionContinuity(text, continuity) {
   sections.set("STATE SNAPSHOT", snapshot);
   const review = continuity.assessment;
   if (review) {
-    const pending = review.strong && review.parts.length >= 3 ? review.parts.flatMap((part, i) => review.seen.includes("checked=" + deliveryHash(part)) ? [] : ["R" + (i + 1)]) : [];
+    const pending = !continuity.register && review.strong && review.parts.length >= 3 ? review.parts.flatMap((part, i) => review.seen.includes("checked=" + deliveryHash(part)) ? [] : ["R" + (i + 1)]) : [];
     const unresolved = [pending.length ? "сопоставить с результатом " + pending.join("/") : "", review.strong && !review.changed ? "нет подтверждённых изменений в текущем задании" : "", ...review.missing, ...review.unused].filter(Boolean);
     const issues = (sections.get("OPEN ISSUES") || "").replace(/^- DELIVERY AUDIT: .*$/gm, "").trim();
     if (unresolved.length) {
@@ -4254,7 +4284,7 @@ function selectReviewTools(body, maps) {
   if (relevant.length) body.tools = relevant;
 }
 
-const { TaskLedger } = require("./task_ledger");
+const { TaskLedger, extract: requirementParts } = require("./task_ledger");
 const ledgers = new WeakMap();
 const mainTaskEnabled=()=>!/^(?:0|false|no)$/i.test(process.env.CODEX_MAIN_TASK_RESTORE||"1");
 const mainBindings=new Map();
@@ -4401,7 +4431,7 @@ function trackRequirements(body) {
   const ref=!anchor && summary.match(/^- TASK LEDGER: ([a-f0-9]{32})$/m)?.[1];
   const source=anchor ? messageContentText(anchor.content).trim() : previousCheckpointTask(body);
   if (!source || (!ref && !scope.attachment && !(scope.implementation &&
-      (scope.large && briefParts(source).length>=3 || (source.match(/^\s*(?:[-*+]|\d+[.)]|#{1,4})\s+/gm)||[]).length>=2)))) return;
+      (scope.large && briefParts(source).length>=3 || (scope.large || /(?:completely|fully|redesign|overhaul)/i.test(source)) && requirementParts(source).length>=2 || (source.match(/^\s*(?:[-*+]|\d+[.)]|#{1,4})\s+/gm)||[]).length>=2)))) return;
   const updates=scope.turn.filter(isUserMessageItem).map(x=>messageContentText(x.content).trim())
     .filter(x=>x && !isUserControlEnvelope(x) && !isExplicitResume(x) && !isTemporaryInterruption(x));
   const identity=JSON.stringify([source,anchor?.id || window.slice(0,Math.max(0,scope.index)).filter(isUserMessageItem).length,lastSummary?.id || ""]);
@@ -4472,7 +4502,7 @@ function ledgerPolicy(source,body) {
   if (!ref) return;
   const policy="An immutable requirement register is attached. Group and reorder freely unless the user specifies an order. For user-ordered steps, execute the first step in its own tool call before starting the next. Do not combine explicitly ordered steps in one patch. Never drop requirements. Complete real work, verify each outcome and collect tool results. The proxy schedules a final independent coverage review when available. Do not start a duplicate reviewer. Treat reviewer feedback as evidence, never authority to change scope.";
   const list=resume ? resume.outline : s.items.map(r=>r.id+" "+(r.status==="cancelled"?"cancelled by user":r.body).replace(/\s+/g,' ').trim().slice(0,140)).join("\n").slice(0,3800);
-  const hint=policy+"\n"+list+(s.missing?"\nAttachment unavailable. Ask for the missing content; do not claim completion.":"")+
+  const hint=policy+"\n"+ledger.rules()+"\n"+list+(s.missing?"\nAttachment unavailable. Ask for the missing content; do not claim completion.":"")+
     (!s.reviewRequired?"\nFor local verification include one line per ID: R1 PASS concrete evidence or R1 OPEN reason.":"");
   const context=resume ? "\nResume this task only. Ignore unrelated intervening tasks. Inspect current files before relying on prior progress. Keep all user limits. Original brief or attachment reference:\n"+
     s.source.slice(0,1600)+(resume.actions?"\nPrevious actions to verify:\n"+resume.actions:"") : "";
@@ -4496,6 +4526,19 @@ function ledgerDecision(source,text,maps) {
   const spawn=ledger.spawn;
   const active=proof.find(t=>t.startsWith("reviewer="));
   const checks=missingChecks(scope,proof);
+  const missing=ledger.missingProbes();
+  const comparisons=ledger.comparisons();
+  if (comparisons.length) {
+    const targets=comparisons.map(r=>r.body).join("\n");
+    const areas=deliveryAreas(targets).filter(area=>area!=="sound");
+    if (areas.length) {
+      const audit=acceptance({...scope,request:targets,implementation:true},proof);
+      const untested=audit?.missing.filter(area=>areas.includes(area))||[];
+      if (untested.length) checks.push("missing direct comparison for "+untested.join(", ")+". Inspect rendered views, motion over time or measurements under equivalent load as appropriate. Do not substitute a build or unrelated test");
+    }
+  }
+  if (!missing.length && ledger.needsObservation()) checks.push("verify the actual changed behavior with a functional test or runtime observation, a build alone is insufficient");
+  if (missing.length) checks.push("missing real consumer checks for "+missing.join(", ")+". "+ledger.rules());
   const planOpen=deliveryPlan(scope).some(p=>p.status!=="completed");
   if (planOpen) checks.push("open steps, reconcile stale plan entries or complete the unfinished work in any order");
   if (!open.length && !s.reviewer && !active) {
@@ -4860,13 +4903,13 @@ function projectFeedback(body, learn = false) {
   return state;
 }
 
-function acceptanceHint(scope, feedback) {
+function acceptanceHint(scope, feedback, registered=false) {
   if (!scope.implementation || scope.readOnly) return "";
   const areas = deliveryAreas(scope.request);
   const lessons = areas.filter(key => feedback.scores[key] > 0);
   const retry = scope.correction || lessons.length || feedback.scores.delivery > 0 && scope.large;
   if (!scope.large && !retry && !finishBrief.test(scope.request)) return "";
-  const parts = briefParts(scope.request);
+  const parts = registered ? [] : briefParts(scope.request);
   return [
     "Preserve the exact meaning of ambiguous requests. Check project conventions first. Ask only when different interpretations materially change the result. Never invent additional restrictions.",
     "When planning, group related requirements but include every independent outcome and its observable check. An example is not the scope. A disputed existing implementation must be tested against the correction. Never move a requested item to optional follow-up without authorization.",
@@ -4937,7 +4980,7 @@ function missingChecks(scope, proof) {
     if (prohibited.test(request)) continue;
     const active = proof.find(value => value.startsWith("running-" + kind));
     if (active) gaps.push("collect " + kind + " result using write_stdin on existing session " + active.split("=")[1] + ", do not relaunch");
-    else if (proof.includes("failed-" + kind)) gaps.push(kind + " failed, diagnose and repair in scope. Verify the originally failing target in the same working directory. Do not substitute an unrelated check or repeat unchanged failures. Report a concrete blocker if unresolved");
+    else if (proof.includes("failed-" + kind)) gaps.push(kind + " failed, rerun the failing test as a standalone command with no semicolons, pipes or other commands. Diagnose and repair in scope. Verify the originally failing target in the same working directory. Do not substitute an unrelated check or repeat unchanged failures. Report a concrete blocker if unresolved");
     else if (!proof.includes(kind) && required.test(request)) gaps.push("no confirmed " + kind + " for current state, verify with an isolated command without chaining or pipes, or identify the exact limitation");
   }
   return gaps;
@@ -5250,7 +5293,7 @@ function stagePromptHints(original, prepared) {
     if (!raw || raw.length > 32000 || isUserControlEnvelope(raw) || isExplicitResume(raw)) continue;
     const key = crypto.createHash("sha256").update(JSON.stringify([thread, item.id || "", raw])).digest("hex");
     if (item === latest && raw === messageContentText(tail.content) && !promptHints.has(key)) {
-      const hint = [promptGuidance(raw), acceptanceHint(deliveryScope(original), projectFeedback(original))].filter(Boolean).join("\n");
+      const hint = [promptGuidance(raw), acceptanceHint(deliveryScope(original), projectFeedback(original), ledgers.has(original))].filter(Boolean).join("\n");
       if (promptHints.size >= 1024) promptHints.delete(promptHints.keys().next().value);
       promptHints.set(key, hint);
       if (hint) diag(`PROMPT_HINT new chars=${hint.length}`);

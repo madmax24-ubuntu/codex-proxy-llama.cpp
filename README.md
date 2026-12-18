@@ -46,6 +46,8 @@ The reviewer receives a short chronological record of successful edits and selec
 
 To return after a side task, send `Resume the main task`. The proxy looks for unfinished tracked work in the same thread and working directory. If several tasks match, send the listed command, such as `Resume task #abcd1234`. Missing or ambiguous records trigger a question before any tools run. A short addition can follow the command, for example `Resume the main task, also check CSV export`. Plain `Continue` stays with the current conversation. Set `CODEX_MAIN_TASK_RESTORE=0` before launch to disable explicit recovery.
 
+For multi-part briefs the agent separates common Russian and English requests into numbered outcomes and keeps those IDs during compaction. Each outcome needs its own evidence. Broad replacements call for a before-and-after comparison and a functional check. When the request involves switching a resource or provider, the agent asks the model to test the real consumer and report expected and actual identities plus fallback status in tool output. An intentional fallback for missing input is a separate case. The checks rely on the model’s tests and review. They can miss requirements or reject valid evidence, especially with ambiguous wording or custom runners.
+
 ## Tested models and Codex versions
 
 | Tested configuration | Context window |

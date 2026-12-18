@@ -328,6 +328,8 @@ test("multiple open tasks require a choice, closed tasks stay closed, forged or 
   resumed.finish();
   assert.ok(!resumed.state.finished);
   resumed.assess(resumed.pending().map(r=>r.id+" PASS checked by tests").join("\n"),true);
+  assert.equal(resumed.pending().length,resumed.state.items.length);
+  resumed.assess(resumed.pending().map((r,i)=>r.id+" PASS check_"+i+".js returns expected values").join("\n"),true);
   resumed.finish();
   assert.ok(!restore(api,[select],thread).ledger);
   assert.ok(!restore(api,[user("Resume task #12345678")],thread).ledger);
@@ -393,4 +395,127 @@ test("no implicit global fallback or revival on missing or corrupt task records"
   assert.ok(v.question && !v.ledger);
   assert.doesNotMatch(v.question,/Закрытые данные/);
   assert.equal(fs.readFileSync(a.file,"utf8"),"{");
+});
+
+test("plain requests preserve shared verbs, constraints, arguments and independent outcomes",()=>{
+  const {extract}=require("../task_ledger");
+  const parts=extract("Найди подходящий инструмент, при этом замысел оставляем прежним, но визуал и звуки надо полностью переделать, причём тестировать надо подробно, обязательно используй доступные инструменты");
+  assert.equal(parts.length,6);
+  assert.match(parts[2],/визуал надо полностью переделать/);
+  assert.match(parts[3],/звуки надо полностью переделать/);
+  assert.deepEqual(extract("Completely replace storage and rendering, verify all routes"),["Completely replace storage","Completely replace rendering","verify all routes"]);
+  assert.deepEqual(extract("Исправь sum(a, b), добавь экспорт, проверь «метод, добавь поле»"),["Исправь sum(a, b)","добавь экспорт","проверь «метод, добавь поле»"]);
+  for (const str of ["Сохрани логин и пароль","Do not replace storage and rendering","Не меняй дизайн и музыку","Keep files and tests"]) assert.deepEqual(extract(str),[str]);
+});
+
+test("reject blanket success, invalidated checks, superficial changes and unverified runtime sources",()=>{
+  const spec={identity:"resources",source:"Completely replace storage and rendering, verify all routes",home:root};
+  const reload=()=>new TaskLedger(root,"resources").open(spec);
+  const review="R1 PASS old provider -> new driver, test lookup.js returns rows from source.db\nR2 PASS placeholders -> live charts and grids, compare.js matched two views\nR3 PASS routes.test.js checks both endpoints";
+  const l=reload();
+  assert.deepEqual(l.missingProbes(),["R1"]);
+  assert.match(l.audit(),/Completely replace storage and rendering/);
+  const ingest=(ledger,turn)=>ledger.ingest(turn,x=>x.output,x=>x.includes("code 1"));
+  const receipt=(id,actual="primary",fallback=false,exit=0,cmd="node verify.js")=>pair(id,"exec_command",{cmd},"Process exited with code "+exit+"\n"+JSON.stringify({id:"R1",expected:"primary",actual,fallback}));
+  ingest(l,[...edit("start"),...receipt("echo","primary",false,0,"echo proof"),...receipt("failed","primary",false,1),...receipt("wrong","other"),...receipt("inactive","primary",true)]);
+  l.assess(review,true);
+  assert.deepEqual(l.pending().map(x=>x.id),["R1"]);
+  ingest(l,receipt("fixed"));
+  const after=reload();
+  assert.deepEqual(after.missingProbes(),[]);
+  after.assess(review.replace("placeholders -> live charts and grids","changed two colors"),true);
+  assert.deepEqual(after.pending().map(x=>x.id),["R2"]);
+  after.assess(review,true);
+  assert.equal(after.pending().length,0);
+  ingest(after,receipt("regression","primary",true));
+  assert.deepEqual(after.missingProbes(),["R1"]);
+  ingest(after,[...receipt("again"),...edit("new")]);
+  assert.deepEqual(reload().missingProbes(),["R1"]);
+  assert.equal(after.pending().length,3);
+  after.assess("R1 PASS all done\nR2 PASS only a cosmetic change\nR3 PASS verified by tests",true);
+  assert.equal(after.pending().length,3);
+});
+
+test("only real runtime checks unlock review, including after handoff",()=>{
+  const api=load();
+  const task=user("Полностью замени источник данных, добавь отчёт, проверь выгрузку");
+  const input=[task,...edit("change"),...pair("build","exec_command",{cmd:"npm run build"},"Process exited with code 0\nbuilt")];
+  const fail=send(api,make(input,"source-gate"),'R1 PASS old -> new data.json {"id":"R1","expected":"x","actual":"x","fallback":false}');
+  assert.ok(fail.ledger);
+  assert.ok(!fail.call);
+  assert.match(fail.tr.deliveryGaps.join(" "),/missing real consumer checks for R1/);
+  const observed=pair("observe","run_js",{code:"return test()"},'{"id":"R1","expected":"live.csv","actual":"live.csv","fallback":false}');
+  const ok=send(api,make([...input,...observed],"source-gate"));
+  assert.equal(ok.call?.name,"spawn_agent");
+  assert.match(JSON.parse(ok.call.arguments).message,/identity checks passed for: R1/);
+  const cont=api.buildCompactionContinuity(make(input));
+  cont.register={key:ok.ledger.state.key,outline:ok.ledger.outline()};
+  const summary=api.buildCompactionRecoverySummary(make(input),cont);
+  assert.doesNotMatch(summary,/^- REQUIREMENTS: R/m);
+  const resumed=restore(load(),[user(summary),user("Продолжай")],"source-gate","global");
+  assert.deepEqual(resumed.ledger.missingProbes(),[]);
+  const solo=new TaskLedger(root,"skip").open({identity:"skip",source:"Замени провайдер, без запуска",home:root});
+  assert.deepEqual(solo.missingProbes(),[]);
+});
+
+test("full replacements need a direct check, separate primary and intentional fallback, no fabricated output",()=>{
+  const ledger=new TaskLedger(root,"scope").open({identity:"scope",source:"Полностью замени музыку, сохрани резерв при отсутствии файла, проверь все варианты",home:root});
+  const run=(turn)=>ledger.ingest(turn,x=>x.output,x=>x.includes("code 1"));
+  const value={id:"R1",expected:"all-four",actual:"all-four",fallback:false};
+  const receipt=JSON.stringify(value);
+  run([...edit("patch"),...pair("build","exec_command",{cmd:"npm run build"},"Process exited with code 0\nbuilt"),
+    ...pair("fake","exec_command",{cmd:"node -e 'console.log("+receipt+")'"},"Process exited with code 0\n"+receipt)]);
+  assert.ok(ledger.needsObservation());
+  assert.deepEqual(ledger.missingProbes(),["R1"]);
+  run(pair("no","run_js",{code:"return check()"},receipt+"\n"+JSON.stringify({...value,fallback:true})));
+  assert.deepEqual(ledger.missingProbes(),["R1"]);
+  run(pair("ok","run_js",{code:"return check()"},JSON.stringify(value,null,2)+"\n"+JSON.stringify({...value,id:"R2",fallback:true})));
+  assert.deepEqual(ledger.missingProbes(),[]);
+  assert.equal(ledger.state.items[1].probe,undefined);
+  ledger.assess('R1 PASS до патча резерв, после патча верные данные в check.js {"id":"R1","expected":"a","actual":"b","fallback":false}',true);
+  assert.match(ledger.state.items[0].evidence,/conflicting/);
+  ledger.assess("R1 PASS до патча резерв, после патча все четыре записи в check.js загружаются напрямую",true);
+  assert.equal(ledger.state.items[0].status,"verified");
+  assert.match(ledger.audit(),/runtime R1 source matched/);
+  assert.doesNotMatch(ledger.audit(),/all-four/);
+  assert.ok(!ledger.needsObservation());
+  run(edit("patch2"));
+  assert.ok(ledger.needsObservation());
+  const script='$f="check.js"\nnode $f\nWrite-Output "exit=$LASTEXITCODE"';
+  run(pair("failedScript","exec_command",{cmd:script},"Process exited with code 0\n"+receipt+"\nexit=1"));
+  assert.deepEqual(ledger.missingProbes(),["R1"]);
+  run(pair("script","exec_command",{cmd:script},"Process exited with code 0\n"+receipt+"\nexit=0"));
+  assert.deepEqual(ledger.missingProbes(),[]);
+});
+
+test("do not accept duplicate or generic evidence for unrelated work, include review findings on retry",()=>{
+  const ledger=new TaskLedger(root,"distinct").open({identity:"distinct",source:"Fix exporter, add import, test roundtrip",home:root});
+  ledger.assess("R1 PASS export.js returns 7 rows\nR2 PASS export.js returns 7 rows\nR3 PASS verified by tests",true);
+  assert.equal(ledger.pending().length,3);
+  assert.match(ledger.audit(),/Identical evidence/);
+  ledger.assess("R1 PASS export.js returns 7 rows\nR2 PASS importer.js accepts 7 rows\nR3 PASS roundtrip.test.js compares all fields",true);
+  assert.equal(ledger.pending().length,0);
+});
+
+test("a successful build and unrelated tests cannot certify a full visual replacement",()=>{
+  const api=load();
+  const input=[user("Полностью переделай визуал, добавь настройки, проверь результат"),...edit("style"),
+    ...pair("tests","exec_command",{cmd:"node --test"},"Process exited with code 0\n1 passed")];
+  const rejected=send(api,make(input,"visual-check"));
+  assert.ok(!rejected.call);
+  assert.match(rejected.tr.deliveryGaps.join(" "),/comparison for visual/);
+  const proof=pair("view","take_screenshot",{},"saved image");
+  assert.equal(send(api,make([...input,...proof],"visual-check")).call?.name,"spawn_agent");
+});
+
+test("marked test scripts preserve individual exit codes and unrelated failures",()=>{
+  const {completionProof}=load();
+  const batch=(key,first,second)=>pair(key,"exec_command",{cmd:'node test.js; echo "test_exit=$LASTEXITCODE"; node smoke.js; echo "smoke_exit=$LASTEXITCODE"; git status --short'},
+    "Process exited with code 0\ntest_exit="+first+"\nsmoke_exit="+second+"\n?? smoke.js");
+  for (const fail of [batch("a",1,0),batch("b",0,1)]) {
+    assert.ok(completionProof(fail).includes("failed-tests"));
+    assert.deepEqual(completionProof([...fail,...batch("c",0,0)]),["tests"]);
+  }
+  const other=pair("d","exec_command",{cmd:"node --test different.test.js"},"Process exited with code 1");
+  assert.ok(completionProof([...other,...batch("e",0,0)]).includes("failed-tests"));
 });
