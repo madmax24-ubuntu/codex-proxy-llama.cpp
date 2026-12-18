@@ -44,6 +44,8 @@ The plan can change order without deleting requirements. Use `Cancel R3` to remo
 
 The reviewer receives a short chronological record of successful edits and selected checks. The proxy waits for its assigned reviewer, validates requirement IDs and limits repeated reviews of the same revision. If the assigned reviewer closes without a verdict, the proxy reports the missing review.
 
+To return after a side task, send `Resume the main task`. The proxy looks for unfinished tracked work in the same thread and working directory. If several tasks match, send the listed command, such as `Resume task #abcd1234`. Missing or ambiguous records trigger a question before any tools run. A short addition can follow the command, for example `Resume the main task, also check CSV export`. Plain `Continue` stays with the current conversation. Set `CODEX_MAIN_TASK_RESTORE=0` before launch to disable explicit recovery.
+
 ## Tested models and Codex versions
 
 | Tested configuration | Context window |

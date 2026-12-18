@@ -101,14 +101,45 @@ class TaskLedger {
     this.dir=path.join(dir,"requirements",hash(thread));
   }
 
-  open({source,identity,ref,updates=[],home}) {
+
+  choices(project) {
+    if (!fs.existsSync(this.dir)) return [];
+    const result=[];
+    for (const file of fs.readdirSync(this.dir)) {
+      if (!/^[a-f0-9]{32}\.json$/.test(file)) continue;
+      const s=JSON.parse(fs.readFileSync(path.join(this.dir,file),"utf8"));
+      if (s.key+".json"!==file || !s.tracked || s.project!==project) continue;
+      const title=one(s.original || s.source).replace(/^#+\s*/,"").slice(0,104);
+      result.push({key:s.key,done:!!s.finished,title});
+    }
+    return result;
+  }
+
+  track() {
+    if (this.state.tracked) return;
+    this.state.tracked=true;
+    this.dirty=true;
+    this.save();
+  }
+
+  finish() {
+    if (this.state.finished || this.state.missing || this.state.reviewer || this.pending().length) return;
+    this.state.finished=true;
+    this.dirty=true;
+    this.save();
+  }
+
+  open({source,identity,ref,updates=[],home,project,restore=false}) {
     const key = ref || hash(identity);
     if (!/^[a-f0-9]{32}$/.test(key)) return;
     this.file=path.join(this.dir,key+".json");
     try {
       this.state=JSON.parse(fs.readFileSync(this.file,"utf8"));
+      if (project && this.state.project && this.state.project!==project) return;
+      if (restore && (!this.state.tracked || this.state.finished || this.state.project!==project)) return;
     } catch(e) {
       if (e.code!=="ENOENT") throw e;
+      if (restore) return;
       const document=attachmentText(source,home);
       const {text,missing}=document;
       if (!text && !missing) return;
@@ -116,6 +147,10 @@ class TaskLedger {
       this.dirty=true;
     }
     const s=this.state;
+    if (project && !s.project) {
+      s.project=project;
+      this.dirty=true;
+    }
     if (s.missing) {
       const retry=attachmentText(s.source,home);
       if (!retry.missing) {
@@ -143,6 +178,7 @@ class TaskLedger {
   change() {
     const s=this.state;
     s.revision++;
+    s.finished=false;
     s.rechecked=false;
     s.formatIssue=false;
     s.attempts=0;

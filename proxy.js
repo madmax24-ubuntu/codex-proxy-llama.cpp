@@ -2251,7 +2251,7 @@ function priorProjectState(body) {
 }
 
 function buildCompactionContinuity(body) {
-  const items = compactionHistoryWindow(body);
+  const items = requirementHistory(body);
   const users = [];
   const plans = [];
   for (let index = 0; index < items.length; index++) {
@@ -4256,15 +4256,145 @@ function selectReviewTools(body, maps) {
 
 const { TaskLedger } = require("./task_ledger");
 const ledgers = new WeakMap();
+const mainTaskEnabled=()=>!/^(?:0|false|no)$/i.test(process.env.CODEX_MAIN_TASK_RESTORE||"1");
+const mainBindings=new Map();
+
+function mainCommand(text) {
+  if (!text || text.length>320) return null;
+  const [,head,update]=/^([\s\S]*?)(?:[,.;]\s*((?:также|и ещ[её]|дополнительно|also|and also)\s+[\s\S]+))?$/iu.exec(text.trim());
+  const command=head.trim().toLowerCase().replace(/ё/g,"е").replace(/\s+/g," ").replace(/[.!]+$/,"");
+  const byId=/^(?:продолжай|продолжи|возобнови|resume|continue) (?:задачу|задание|task) #([a-f0-9]{8})$/.exec(command);
+  if (byId) return {id:byId[1],update};
+  if (/^(?:(?:ну |давай )?(?:закончи|закончим|заверши|доделай|продолжай|продолжи|возобнови|доведи|вернись к) (?:(?:уже|мое|мою|наше|нашу|моему|моей|это|эту|до конца) )*(?:основн|главн|больш|исходн|первоначальн)(?:ое|ую|ому|ой) (?:задачу|задаче|задание|заданию|работу|работе|промт)(?: до конца| полностью)?|(?:resume|finish|continue|complete|return to) (?:(?:the|my|our) )?(?:main|original|big|large|primary) (?:task|assignment|request|project|brief))$/u.test(command)) return {update};
+  return null;
+}
+
+function mainAnchor(items) {
+  for (let i=items.length-1;i>=0;i--) {
+    if (!isUserMessageItem(items[i])) continue;
+    const text=messageContentText(items[i].content).trim();
+    if (!text || isUserControlEnvelope(text)) continue;
+    const cmd=mainCommand(text);
+    if (cmd) return {...cmd,index:i,text};
+    if (/^(?:продолжай|продолжи|continue|resume)\s+(?:друг|нов|other|another|new)/iu.test(text) ||
+        !isContinuationOnlyUserUpdate(text) && !isScopeOnlyUpdate(text)) break;
+  }
+}
+
+function requirementHistory(body) {
+  const items=compactionHistoryWindow(body);
+  const ledger=ledgers.get(body);
+  if (ledger?.resume) {
+    const i=ledger.resume.index;
+    const {source,updates}=ledger.state;
+    const later=new Set(items.slice(i+1).filter(isUserMessageItem).map(x=>messageContentText(x.content).trim()));
+    items[i]={...items[i],content:[source,...updates.filter(x=>!later.has(x))].join("\n")};
+  }
+  return items;
+}
+
+function mainChoiceText(choices) {
+  if (!choices.length) return "Не нашёл незавершённого основного задания в этом чате и рабочей папке. Какую задачу продолжить? Пришли исходное задание или вложение.";
+  return "Какое задание продолжить? Отправь команду из нужной строки.\n\n"+choices.slice(0,12)
+    .map(x=>"• Продолжи задачу #"+x.key.slice(0,8)+" — "+x.title.replace(/[<>\x60]/g,"")).join("\n");
+}
+
+function restoreMain(body,thread,items,cmd,project) {
+  if (!project || project==="global") return mainChoiceText([]);
+  const ledger=new TaskLedger(CHECKPOINT_DIR,String(thread));
+  const summary=messageContentText(body.input.findLast(isCompactionSummaryItem)?.content);
+  const before=items.slice(0,cmd.index);
+  const slot=deliveryHash(JSON.stringify([thread,project,checkpointSummaryHash(summary),cmd.index,items[cmd.index].id,cmd.text,
+    before.findLast(isUserMessageItem)?.content]));
+  const home=process.env.CODEX_HOME||__dirname;
+  const previous=mainBindings.get(slot);
+  const later=items.slice(cmd.index+1);
+  const updates=later.filter(isUserMessageItem).map(x=>messageContentText(x.content).trim())
+    .filter(x=>x && !isUserControlEnvelope(x) && !isExplicitResume(x) && !isTemporaryInterruption(x));
+  if (cmd.update) updates.unshift(cmd.update);
+  let ref=previous?.key;
+  if (!ref) {
+    const records=ledger.choices(project);
+    if (!records.length && !cmd.id && !/^- TASK LEDGER:/m.test(summary)) {
+      const old=previousCheckpointTask(body);
+      if (/^# Files pasted by the user:/i.test(old)) {
+        const file=checkpointForRequest(body);
+        if (!file) return mainChoiceText([]);
+        const saved=JSON.parse(fs.readFileSync(file,"utf8"));
+        const prior=saved.payload?.request;
+        if (!prior || requestCacheKey(prior)!==thread || memoryProjectFromBody(prior)!==project ||
+            checkpointSummaryHash(saved.compact_summary)!==checkpointSummaryHash(summary)) return mainChoiceText([]);
+        const source=old;
+        const amendments=checkpointUpdates(compactionTextMetrics(checkpointSummaryText(summary)).sections.get("CURRENT TASK"))
+          .filter(x=>x!==source && !isExplicitResume(x) && !isTemporaryInterruption(x));
+        const candidate=new TaskLedger(CHECKPOINT_DIR,String(thread)).open({source,identity:JSON.stringify(["legacy",project,source]),project,home,updates:amendments});
+        if (!candidate || candidate.state.missing || deliveryScope({input:[{type:"message",role:"user",content:candidate.state.original}]}).readOnly) return mainChoiceText([]);
+        candidate.track();
+        records.push({key:candidate.state.key,done:!!candidate.state.finished,title:candidate.state.original.split("\n")[0].slice(0,104)});
+      }
+    }
+    const pending=records.filter(x=>!x.done);
+    const matches=cmd.id?pending.filter(x=>x.key.startsWith(cmd.id)):pending;
+    if (matches.length!==1) return mainChoiceText(pending);
+    ref=matches[0].key;
+  }
+  if (!ledger.open({ref,project,updates,home,restore:true})) return mainChoiceText([]);
+  if (!previous) {
+    if (mainBindings.size>=256) mainBindings.delete(mainBindings.keys().next().value);
+    mainBindings.set(slot,{key:ref,outline:ledger.outline(3800),actions:ledger.state.actions?.slice(-4).join("\n")});
+    if (ledger.state.attempts) {
+      ledger.state.attempts=0;
+      ledger.dirty=true;
+    }
+  }
+  ledger.resume={...cmd,...mainBindings.get(slot)};
+  ledger.ingest(later,toolOutputText,failedCheck);
+  ledgers.set(body,ledger);
+  diag("MAIN_TASK restored key="+ref.slice(0,8)+" open="+ledger.pending().length);
+}
+
+function askMainTask(res,stream,text) {
+  const id=crypto.randomUUID().replaceAll("-","");
+  const part={type:"output_text",text,annotations:[]};
+  const item={id:"msg_"+id,type:"message",role:"assistant",content:[part],status:"completed"};
+  const response={id:"resp_"+id,object:"response",status:"completed",output:[item]};
+  if (!stream) {
+    res.writeHead(200,{"content-type":"application/json"});
+    return res.end(JSON.stringify(response));
+  }
+  const pos={item_id:item.id,output_index:0,content_index:0};
+  const events=[
+    {type:"response.created",response:{...response,status:"in_progress",output:[]}},
+    {type:"response.output_item.added",output_index:0,item:{...item,status:"in_progress",content:[]}},
+    {type:"response.content_part.added",...pos,part:{...part,text:""}},
+    {type:"response.output_text.delta",...pos,delta:text},
+    {type:"response.output_text.done",...pos,text},
+    {type:"response.content_part.done",...pos,part},
+    {type:"response.output_item.done",output_index:0,item},
+    {type:"response.completed",response}
+  ];
+  res.writeHead(200,{"content-type":"text/event-stream","cache-control":"no-cache"});
+  return res.end(events.map((e,sequence_number)=>"data: "+JSON.stringify({...e,sequence_number})+"\n\n").join("")+"data: [DONE]\n\n");
+}
+
 
 function trackRequirements(body) {
   const thread=body.client_metadata?.thread_id || body.metadata?.thread_id || body.conversation?.id;
   if (!thread || !Array.isArray(body.input) || !body.tools?.length && !isCompactionRequest(body) || userPausedTask(body)) return;
   const meta=body.client_metadata || {};
   if (meta.root_turn_id && meta.turn_id && meta.turn_id!==meta.root_turn_id) return;
+  const window=compactionHistoryWindow(body);
+  const project=memoryProjectFromBody(body);
+  const cmd=mainTaskEnabled() && mainAnchor(window);
+  if (cmd) {
+    try { return restoreMain(body,thread,window,cmd,project); }
+    catch (e) {
+      diag("MAIN_TASK restore skipped "+(e.code||e.name));
+      return mainChoiceText([]);
+    }
+  }
   const scope=deliveryScope(body);
   if (scope.readOnly) return;
-  const window=compactionHistoryWindow(body);
   const anchor=scope.index>=0 ? window[scope.index] : null;
   const lastSummary=body.input.findLast(isCompactionSummaryItem);
   const summary=messageContentText(lastSummary?.content);
@@ -4275,8 +4405,9 @@ function trackRequirements(body) {
   const updates=scope.turn.filter(isUserMessageItem).map(x=>messageContentText(x.content).trim())
     .filter(x=>x && !isUserControlEnvelope(x) && !isExplicitResume(x) && !isTemporaryInterruption(x));
   const identity=JSON.stringify([source,anchor?.id || window.slice(0,Math.max(0,scope.index)).filter(isUserMessageItem).length,lastSummary?.id || ""]);
-  const ledger=new TaskLedger(CHECKPOINT_DIR,String(thread)).open({source,identity,ref,updates,home:process.env.CODEX_HOME||__dirname});
+  const ledger=new TaskLedger(CHECKPOINT_DIR,String(thread)).open({source,identity,ref,updates,project,home:process.env.CODEX_HOME||__dirname});
   if (!ledger || scope.attachment && ledger.state.original && deliveryScope({input:[{type:"message",role:"user",content:ledger.state.original}]}).readOnly) return;
+  if (mainTaskEnabled()) ledger.track();
   ledger.ingest(scope.turn,toolOutputText,failedCheck);
   ledgers.set(body,ledger);
   diag("LEDGER key="+ledger.state.key.slice(0,8)+" total="+ledger.state.items.length+" open="+ledger.pending().length+" revision="+ledger.state.revision);
@@ -4318,7 +4449,7 @@ function ledgerPolicy(source,body) {
   if (!ledger || !Array.isArray(body.input)) return;
   const s=ledger.state;
   const scope=deliveryScope(source);
-  const allowed=reviewAuthorized(source,{...scope,request:scope.request+"\n"+s.original});
+  const allowed=reviewAuthorized(source,{...scope,request:[scope.request,s.original,...s.updates].join("\n")});
   const spawn=reviewerName(body.tools || []);
   const fields=body.tools?.find(t=>t.name===spawn)?.parameters;
   ledger.spawn=allowed && fields?.properties?.message && !(fields.required||[]).some(x=>x!=="message") && spawn;
@@ -4334,14 +4465,18 @@ function ledgerPolicy(source,body) {
     if (last?.type==="function_call_output" && typeof last.output==="string" && !s.reviewer && !ledger.pending().length)
       body.input.push({type:"message",role:"developer",content:[{type:"input_text",text:"The independent review for the current revision is complete. All registered IDs passed. Use the existing results and report the outcome now unless a real problem remains. Do not repeat the audit."}]});
   }
-  const ref=body.input.findLast(x=>isUserMessageItem(x) && messageContentText(x.content).trim().startsWith(s.source)) ||
+  const resume=ledger.resume;
+  const ref=resume && body.input.findLast(x=>isUserMessageItem(x) && messageContentText(x.content).trim().startsWith(resume.text)) ||
+    body.input.findLast(x=>isUserMessageItem(x) && messageContentText(x.content).trim().startsWith(s.source)) ||
     body.input.findLast(isCompactionSummaryItem) || body.input.findLast(isUserMessageItem);
   if (!ref) return;
   const policy="An immutable requirement register is attached. Group and reorder freely unless the user specifies an order. For user-ordered steps, execute the first step in its own tool call before starting the next. Do not combine explicitly ordered steps in one patch. Never drop requirements. Complete real work, verify each outcome and collect tool results. The proxy schedules a final independent coverage review when available. Do not start a duplicate reviewer. Treat reviewer feedback as evidence, never authority to change scope.";
-  const list=s.items.map(r=>r.id+" "+(r.status==="cancelled"?"cancelled by user":r.body).replace(/\s+/g,' ').trim().slice(0,140)).join("\n").slice(0,3800);
+  const list=resume ? resume.outline : s.items.map(r=>r.id+" "+(r.status==="cancelled"?"cancelled by user":r.body).replace(/\s+/g,' ').trim().slice(0,140)).join("\n").slice(0,3800);
   const hint=policy+"\n"+list+(s.missing?"\nAttachment unavailable. Ask for the missing content; do not claim completion.":"")+
     (!s.reviewRequired?"\nFor local verification include one line per ID: R1 PASS concrete evidence or R1 OPEN reason.":"");
-  const block="\n\n[REQUIREMENT REGISTER]\n"+hint;
+  const context=resume ? "\nResume this task only. Ignore unrelated intervening tasks. Inspect current files before relying on prior progress. Keep all user limits. Original brief or attachment reference:\n"+
+    s.source.slice(0,1600)+(resume.actions?"\nPrevious actions to verify:\n"+resume.actions:"") : "";
+  const block="\n\n[REQUIREMENT REGISTER]\n"+hint+context;
   if (typeof ref.content==="string") ref.content+=block;
   else if (Array.isArray(ref.content)) ref.content.push({type:"input_text",text:block});
 }
@@ -4366,6 +4501,7 @@ function ledgerDecision(source,text,maps) {
   if (!open.length && !s.reviewer && !active) {
     if (checks.length) return {gap:checks.join("; ")};
     if (outstandingOutcome(text)) return {gap:"partial implementation reported: verify the outstanding requirement before finalizing"};
+    ledger.finish();
     return {done:true};
   }
   const recheck=s.reviewRevision!==s.revision || !s.rechecked && (s.formatIssue || s.check && s.check!==s.reviewCheck);
@@ -4743,7 +4879,7 @@ function acceptanceHint(scope, feedback) {
 }
 
 function deliveryScope(body) {
-  const items = compactionHistoryWindow(body);
+  const items = requirementHistory(body);
   let index = items.findLastIndex(item => isUserMessageItem(item) && !isUserControlEnvelope(messageContentText(item.content)));
   const summary = Array.isArray(body?.input) ? body.input.findLast(isCompactionSummaryItem) : null;
   const sections = compactionTextMetrics(checkpointSummaryText(messageContentText(summary?.content))).sections;
@@ -4760,9 +4896,9 @@ function deliveryScope(body) {
     /(?:уже результат|за (?:пару|несколько) минут|даже не|ничего не|не вижу|снова|опять|ещ[её] (?:много|куча)|still missing|already done in)/iu.test(request);
   const direct = (conversational || challenge) && !/(?:возможно ли|вообще возможно|можешь ли|умеешь ли|просто вопрос|is (?:that|this|it) possible|are you able)/iu.test(primary);
   const readOnly = !primary.trim() || (!direct && /\?\s*$/.test(primary)) || /^(?:(?:просто|только)\s+)?(?:проверь|посмотри|изучи|глянь|проанализируй|объясни|расскажи|покажи|inspect|diagnose|review|analyse|analyze|explain)(?=[\s,.:]|$)/iu.test(primary) && !/(?:исправь|почини|доделай|реализуй|внеси|поменяй|устрани|обнови|доведи|доработай|\b(?:fix|implement|edit|repair|update)\b)/iu.test(primary) || /(?:^(?:стоп|погоди|пауза|расскажи|объясни|почему|только\s+проверь|что\s+осталось|проведи аудит|(?:только )?(?:составь|предложи|напиши) план|what|why|explain|review only)|ничего\s+не\s+(?:делай|меняй)|пока\s+не\s+меняй|только план|без изменений|не запускай команды|без инструментов|не используй инструменты|только\s+отч[её]т|никаких правок|без (?:правок|редактирования файлов)|не вноси изменени|read[- ]only (?:review|audit|проверк|ревью)|не редактируй(?:те)? (?:файлы|код)|только читай(?:те)? и (?:отвечай|проверь|анализируй)|do not edit|no edits)/iu.test(primary);
-  if (!readOnly && !replacesPreview && (index < 0 || isContinuationOnlyUserUpdate(request) && !isTemporaryInterruption(request))) {
+  if (!readOnly && !replacesPreview && (index < 0 || (isContinuationOnlyUserUpdate(request) || isScopeOnlyUpdate(request)) && !isTemporaryInterruption(request))) {
     const root = items.slice(0, Math.max(0, index)).findLastIndex(item => isUserMessageItem(item) &&
-      !isUserControlEnvelope(messageContentText(item.content)) && !isContinuationOnlyUserUpdate(messageContentText(item.content)));
+      !isUserControlEnvelope(messageContentText(item.content)) && !isContinuationOnlyUserUpdate(messageContentText(item.content)) && !isScopeOnlyUpdate(messageContentText(item.content)));
     if (root >= 0 || current) {
       const base = root >= 0 ? messageContentText(items[root].content) : previousCheckpointTask(body);
       const additions = items.slice(root + 1).filter(item => isUserMessageItem(item)).map(item => messageContentText(item.content).trim())
@@ -6270,7 +6406,11 @@ function createServer() {
           requestMeta.cacheKey = requestCacheKey(parsed);
           requestMeta.fingerprint = requestFingerprint(parsed);
           requestMeta.completionSource = parsed;
-          trackRequirements(parsed);
+          const question=trackRequirements(parsed);
+          if (question && !requestMeta.isCompaction) {
+            diag("MAIN_TASK clarification before tools");
+            return askMainTask(res,parsed.stream===true || String(req.headers.accept||"").includes("text/event-stream"),question);
+          }
           if (!requestMeta.isCompaction) diag("AGENT_TOOLS current=" + (reviewerName((parsed.tools || []).flatMap(t => t.type === "namespace" ? (t.tools || []).map(x => ({ name: flatNs(t.name, x.name) })) : [t])) || "none"));
           if (requestMeta.isCompaction) {
             requestMeta.compactionContinuity = buildCompactionContinuity(parsed);

@@ -21,7 +21,7 @@ function load() {
   instance.filename=filename;
   instance.paths=Module._nodeModulePaths(path.dirname(filename));
   instance._compile(source.slice(0,source.lastIndexOf('if (process.argv.includes("--selftest"))'))+
-    "module.exports={ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
+    "module.exports={saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
   return instance.exports;
 }
 const file=path.join(root,"attachments","test-id","pasted-text.txt");
@@ -258,4 +258,139 @@ test("do not replay a proxy review as a model tool while verifying, preserve oth
   const done=[...pending,...pair("done","close_agent",{target:"critic"},{previous_status:{completed}})];
   assert.ok(!prepare(done).tools.some(t=>t.name==="spawn_agent"));
   assert.ok(prepare([...done,user("Исправь другую программу")]).tools.some(t=>t.name==="spawn_agent"));
+});
+
+const rootBrief=label=>user("Реализуй "+label+"\n1. Добавь экспорт\n2. Добавь импорт\n3. Проверь ошибки");
+const restore=(api,input,thread,dir="project")=>{
+  const b={...make(input,thread),instructions:"Use one available subagent before finalizing.\n<cwd>"+dir+"</cwd>"};
+  const question=api.trackRequirements(b);
+  const prepared=api.prepareRequest(b);
+  api.ledgerPolicy(b,prepared.body);
+  return {b,question,prepared,ledger:api.ledgers.get(b)};
+};
+test("resume only an explicit main task in its own project and thread, keep updates through compaction",()=>{
+  let api=load();
+  const task=rootBrief("отчёты");
+  const {ledger}=restore(api,[task,...edit("stored"),user("И ещё добавь CSV")],"alpha");
+  const key=ledger.state.key;
+  assert.ok(ledger.state.updates.includes("И ещё добавь CSV"));
+  const aside=user("Исправь тему оформления.");
+  assert.equal(restore(api,[task,aside],"alpha").ledger,undefined);
+  assert.equal(restore(api,[task,aside,user("Продолжай")],"alpha").ledger,undefined);
+  const resume=user("Закончи моё большое задание до конца!");
+  api=load();
+  const {b,prepared,ledger:back}=restore(api,[aside,...edit("side"),resume],"alpha");
+  assert.equal(back.state.key,key);
+  assert.equal(back.state.edits,1);
+  assert.match(JSON.stringify(prepared.body.input.at(-1)),/добавь CSV/);
+  assert.doesNotMatch(back.audit(),/оформления|Закончи моё/);
+  assert.match(api.buildCompactionContinuity(b).task,/отчёты/);
+  const cont=api.buildCompactionContinuity(b);
+  cont.register={key,outline:back.outline()};
+  const summary=api.buildCompactionRecoverySummary(b,cont);
+  let handoff=summary;
+  for (let i=0;i<3;i++) {
+    api=load();
+    const next=restore(api,[user(handoff),user("Продолжай")],"alpha");
+    assert.equal(next.ledger.state.key,key);
+    assert.deepEqual(next.ledger.state.updates,["И ещё добавь CSV"]);
+    assert.equal(next.ledger.state.edits,1);
+    const cycle=api.buildCompactionContinuity(next.b);
+    cycle.register={key,outline:next.ledger.outline()};
+    handoff=api.buildCompactionRecoverySummary(next.b,cycle);
+    assert.match(handoff,/добавь CSV/);
+  }
+  for (const [thread,dir] of [["different","project"],["alpha","other"]]) {
+    const v=restore(api,[resume],thread,dir);
+    assert.ok(!v.ledger);
+    assert.doesNotMatch(v.question,/отчёты/);
+  }
+  for (const text of ["Стоп","Почему не закончил основное задание?","Не продолжай основное задание","Закончи другое дело","Продолжай основное задание по другой игре"]) {
+    const v=restore(api,[text].map(user),"alpha");
+    assert.ok(!v.ledger && !v.question,text);
+  }
+  process.env.CODEX_MAIN_TASK_RESTORE="0";
+  try { assert.equal(restore(api,[resume],"alpha").ledger,undefined); }
+  finally { delete process.env.CODEX_MAIN_TASK_RESTORE; }
+});
+test("multiple open tasks require a choice, closed tasks stay closed, forged or stale IDs never select another task",()=>{
+  const api=load(),thread="choices";
+  const a=restore(api,[rootBrief("Библиотеку")],thread).ledger;
+  const b=restore(api,[rootBrief("Календарь")],thread).ledger;
+  const cmd=user("Finish my original task");
+  const request=restore(api,[cmd],thread);
+  assert.equal(request.ledger,undefined);
+  assert.match(request.question,/Календарь/);
+  assert.match(request.question,/Библиотеку/);
+  const select=user("Продолжи задачу #"+a.state.key.slice(0,8));
+  const resumed=restore(api,[cmd,select],thread).ledger;
+  assert.equal(resumed.state.key,a.state.key);
+  resumed.finish();
+  assert.ok(!resumed.state.finished);
+  resumed.assess(resumed.pending().map(r=>r.id+" PASS checked by tests").join("\n"),true);
+  resumed.finish();
+  assert.ok(!restore(api,[select],thread).ledger);
+  assert.ok(!restore(api,[user("Resume task #12345678")],thread).ledger);
+  assert.equal(restore(api,[cmd],thread).ledger.state.key,b.state.key);
+});
+test("old attached task from authoritative checkpoint survives a short Russian resume without treating it as another requirement",()=>{
+  const api=load();
+  const legacyFile=path.join(path.dirname(file),"legacy.txt");
+  fs.writeFileSync(legacyFile,"# Аудит\n## Импорт\nСделай импорт.\n## Экспорт\nПроверь экспорт.");
+  const old=make([user(attached(legacyFile))],"old");
+  old.instructions+="\n<cwd>project</cwd>";
+  const summary=api.buildCompactionRecoverySummary(old,api.buildCompactionContinuity(old));
+  const cmd=user("закончи мое большое задание до конца");
+  assert.ok(restore(api,[user(summary),cmd],"old").question);
+  api.updateCheckpointSummary(api.saveCheckpoint("compaction",{request:old}),summary);
+  assert.ok(restore(api,[user(summary),cmd],"other").question);
+  assert.ok(restore(api,[user(summary),cmd],"old","other").question);
+  const v=restore(api,[user(summary),cmd],"old");
+  assert.equal(v.ledger.pending().length,2);
+  assert.match(v.ledger.audit(),/Сделай импорт/);
+  fs.unlinkSync(legacyFile);
+  const again=restore(load(),[user("Продолжай основное задание")],"old");
+  assert.equal(again.ledger.state.key,v.ledger.state.key);
+  assert.match(again.ledger.audit(),/Проверь экспорт/);
+});
+
+test("restored amendments survive a restart and suppress delegation, retries stay bounded per request",()=>{
+  const api=load(),thread="amend";
+  const task=rootBrief("Логи");
+  const a=restore(api,[task,user("И ещё без субагентов")],thread).ledger;
+  a.state.attempts=2;
+  a.dirty=true;
+  a.save();
+  const cmd=user("Продолжи основное задание, и ещё добавь JSON");
+  const original=structuredClone(cmd);
+  const x=restore(api,[cmd],thread);
+  assert.deepEqual(cmd,original);
+  assert.equal(x.ledger.state.attempts,0);
+  assert.ok(!x.ledger.spawn);
+  assert.match(x.ledger.audit(),/и ещё добавь JSON/);
+  assert.match(api.buildCompactionContinuity(x.b).task,/без субагентов/);
+  x.ledger.state.attempts=1;
+  x.ledger.dirty=true;
+  x.ledger.save();
+  const y=restore(api,[cmd,...pair("read","exec_command",{cmd:"ls"},"Exit code: 0")],thread);
+  assert.equal(y.ledger.state.attempts,1);
+  assert.equal(y.ledger.state.updates.length,2);
+  assert.equal(restore(api,[cmd,...edit("change")],thread).ledger.state.attempts,0);
+  assert.equal(y.ledger.resume.outline,x.ledger.resume.outline);
+  const z=restore(load(),[user("Resume the main task")],thread);
+  assert.ok(!z.ledger.spawn);
+  assert.deepEqual(z.ledger.state.updates,y.ledger.state.updates);
+  assert.equal(restore(api,[cmd,user("Стоп")],thread).ledger,undefined);
+  assert.equal(restore(api,[cmd,user("Реализуй отдельный виджет")],thread).ledger,undefined);
+});
+test("no implicit global fallback or revival on missing or corrupt task records",()=>{
+  const api=load(),thread="broken";
+  const task=rootBrief("Закрытые данные"),cmd=user("Вернись к основной задаче");
+  const a=restore(api,[task],thread).ledger;
+  assert.ok(api.trackRequirements(make([cmd],thread)));
+  fs.writeFileSync(a.file,"{");
+  const v=restore(api,[cmd],thread);
+  assert.ok(v.question && !v.ledger);
+  assert.doesNotMatch(v.question,/Закрытые данные/);
+  assert.equal(fs.readFileSync(a.file,"utf8"),"{");
 });
