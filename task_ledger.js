@@ -356,6 +356,11 @@ class TaskLedger {
       this.dirty=true;
     }
     const s=this.state;
+    if (s.incompleteReview && s.reviewInterruptions==null && !s.reviewer) {
+      s.reviewInterruptions=1;
+      s.reviewFailed=false;
+      this.dirty=true;
+    }
     if (project && !s.project) {
       s.project=project;
       this.dirty=true;
@@ -432,7 +437,7 @@ class TaskLedger {
 
   assess(text,independent) {
     const s=this.state;
-    if (!text || !independent && (!s.check || s.reviewRequired || s.incompleteReview)) return;
+    if (!text || !independent && (!s.check || s.reviewRequired || s.incompleteReview && s.check===s.reviewCheck)) return;
     const rejected=new Set(),seen=new Set(),duplicates=new Set(),proofs=new Map();
     const {compare,probe}=demands(s);
     const requested=this.pending().map(r=>r.id);
@@ -518,10 +523,15 @@ class TaskLedger {
         s.reviewCheck=s.check;
         s.attempts=0;
         s.rounds++;
-        s.waits=0;
+        s.lastActiveWait=s.waits=0;
+        s.reviewActivity=Date.now();
+        s.waitErrors=0;
         s.reviewEnded=s.closeFailed=s.reviewReturned=false;
         delete s.reviewCloseCall;
-        if (/^[\w-]{1,100}$/.test(data?.agent_id||"")) s.reviewer=data.agent_id;
+        if (/^[\w-]{1,100}$/.test(data?.agent_id||"")) {
+          s.reviewer=data.agent_id;
+          s.reviewFailed=s.incompleteReview=false;
+        }
         else s.reviewFailed=true;
       } else if (native && s.reviewer && /^(?:wait|wait_agent|close_agent)$/.test(name)) {
         const ids=a?.targets??a?.ids??a?.target??a?.id??a?.agent_id;
@@ -529,13 +539,17 @@ class TaskLedger {
         const status=name==="close_agent"?data?.previous_status:data?.status?.[s.reviewer];
         if (name!=="close_agent") {
           s.waits=(s.waits||0)+1;
-          if (!s.reviewReturned && (status?.failed || status?.errored || /^(?:failed|errored|shutdown|not_found)$/i.test(String(status)) || !data?.timed_out && !status)) s.reviewFailed=true;
+          if (!s.reviewReturned) {
+            s.waitErrors=data?.timed_out || status ? 0 : (s.waitErrors||0)+1;
+            if (status?.failed || status?.errored || /^(?:completed|failed|errored|shutdown|not_found)$/i.test(String(status)) || !data?.status && reviewerGone(out)) s.reviewEnded=true;
+          }
         }
         const completed=typeof status?.completed==="string";
         if (completed) s.reviewEnded=true;
-        if (!s.reviewReturned && completed && s.reviewRevision===s.revision) {
+        if (!s.reviewReturned && completed && status.completed.trim() && s.reviewRevision===s.revision) {
           this.assess(status.completed,true);
           s.reviewReturned=true;
+          s.reviewInterruptions=0;
         }
         if (name==="close_agent") {
           if (status==null && !reviewerGone(out)) {
@@ -545,7 +559,8 @@ class TaskLedger {
           s.reviewCloseCall=item.call_id;
           delete s.reviewer;
           if (!s.reviewReturned && s.reviewRevision===s.revision) {
-            s.reviewFailed=true;
+            s.reviewInterruptions=(s.reviewInterruptions||0)+1;
+            s.reviewFailed=s.reviewInterruptions>1;
             s.incompleteReview=true;
           }
           s.reviewEnded=s.closeFailed=s.reviewReturned=false;

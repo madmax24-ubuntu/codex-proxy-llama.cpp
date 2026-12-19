@@ -640,14 +640,14 @@ test("after stalled reviews an actual repair with a fresh check earns one more r
   assert.ok(!send(api,make(final,"last-check")).call);
 });
 
-const lifecycle=(name,key="target",type="string")=>{
+const lifecycle=(name,key="target",type="string",brief=rootBrief("отчёты"))=>{
   const api=load();
   const native={type:"namespace",name:"multi_agent_v1",tools:[
     tools[1],{type:"function",name:"wait_agent",parameters:{type:"object",properties:{targets:{type:"array"}},required:["targets"]}},
     {type:"function",name:"close_agent",parameters:{type:"object",properties:{[key]:{type}},required:[key]}}
   ]};
   const body=input=>({...make(input,name),tools:[tools[0],native]});
-  const input=[rootBrief("отчёты"),...edit("start"),...pair("test","exec_command",{cmd:"node --test"},"Exit code: 0")];
+  const input=[brief,...edit("start"),...pair("test","exec_command",{cmd:"node --test"},"Exit code: 0")];
   const first=send(api,body(input));
   const pending=[...input,first.call,{type:"function_call_output",call_id:first.call.call_id,output:'{"agent_id":"critic"}'}];
   const verdict=first.ledger.state.items.map((r,i)=>r.id+(i===1?" OPEN missing parse.js validation":" PASS test"+i+".js returns 42 rows")).join("\n");
@@ -661,6 +661,88 @@ const lifecycle=(name,key="target",type="string")=>{
   }
   return {api,body,pending,returned,step,verdict};
 };
+
+test("review waits scale with remaining work and only fresh activity from the right child extends them",t=>{
+  let now=Date.now();
+  t.mock.method(Date,"now",()=>now);
+  for (const n of [3,19,64]) {
+    const brief=user(Array.from({length:n},(_,i)=>(i+1)+". Реализуй проверку модуля "+i).join("\n"));
+    const {api,pending,returned,step}=lifecycle("size-"+n,"target","string",brief);
+    const start=step(pending);
+    assert.equal(start.ledger.pending().length,n);
+    assert.equal(start.action.name,"wait_agent");
+    const progress=(thread,id,cmd=id)=>api.trackRequirements({client_metadata:{thread_id:thread,turn_id:"child",root_turn_id:"parent"},tools,input:pair(id,"exec_command",{cmd:"node --test "+cmd},"Exit code: 0")});
+    const input=[...pending];
+    for(let i=1;i<=6;i++) {
+      now+=60000;
+      input.push(...pair("wait-"+i,"wait_agent",{targets:["critic"]},{timed_out:true,status:{}}));
+    }
+    assert.equal(step(input).action.name,"wait_agent");
+    now+=120000;
+    progress("other","first");
+    assert.equal(step(input).action?.name,n===3?undefined:"wait_agent");
+    progress("critic","read");
+    assert.equal(step(input).action.name,"wait_agent");
+    now+=21*60000;
+    progress("critic","read");
+    assert.ok(!step(input).action);
+    progress("critic","new-id","read");
+    assert.ok(!step(input).action);
+    progress("critic","check");
+    assert.equal(step(input).action.name,"wait_agent");
+    assert.equal(step([...input,...returned]).action.name,"close_agent");
+  }
+});
+
+test("manual cancellation and background requests take priority over review recovery",()=>{
+  const {pending,step}=lifecycle("cancel-review");
+  assert.equal(step(pending).action.name,"wait_agent");
+  for (const text of ["Стоп","Отмени проверку","Закрой субагента","Не жди","Leave the reviewer in the background","Cancel the review"]) {
+    assert.ok(!step([...pending,user(text)]).action);
+  }
+});
+
+test("an interrupted managed review gets one replacement, survives reload and uses only its new verdict",()=>{
+  const {pending,body,step,verdict}=lifecycle("interrupted");
+  const closed=[...pending,...pair("early","close_agent",{target:"critic"},{previous_status:"running"})];
+  const {ledger}=step(closed);
+  assert.ok(ledger.state.incompleteReview);
+  delete ledger.state.reviewInterruptions;
+  ledger.state.reviewFailed=ledger.dirty=true;
+  ledger.save();
+  const api=load();
+  const retry=send(api,body(closed));
+  assert.equal(retry.call?.name,"spawn_agent");
+  const started=[...closed,retry.call,{type:"function_call_output",call_id:retry.call.call_id,output:'{"agent_id":"new"}'}];
+  assert.ok(!api.completionProof(started).includes("review-failed"));
+  const active=step([...started,...pair("late","wait_agent",{targets:["critic"]},{status:{critic:{completed:verdict}}})]);
+  assert.deepEqual(JSON.parse(active.action.arguments).targets,["new"]);
+  assert.equal(active.ledger.pending().length,ledger.state.items.length);
+  const done=step([...started,...pair("accepted","wait_agent",{targets:["new"]},{status:{new:{completed:verdict}}})]);
+  assert.equal(done.action.name,"close_agent");
+  assert.equal(done.ledger.state.incompleteReview,false);
+  assert.deepEqual(done.ledger.pending().map(r=>r.id),["R2"]);
+});
+
+test("repeated interruptions require fresh local checks without unlimited respawning",()=>{
+  const {api,body,pending,step,verdict}=lifecycle("twice");
+  const failed=[...pending,...pair("error","wait_agent",{targets:["critic"]},{status:{critic:{errored:"failed"}}})];
+  const release=step(failed);
+  assert.equal(release.action.name,"close_agent");
+  const closed=[...failed,release.action,{type:"function_call_output",call_id:release.action.call_id,output:'{"previous_status":"shutdown"}'}];
+  const retry=send(api,body(closed));
+  assert.equal(retry.call?.name,"spawn_agent");
+  const twice=[...closed,retry.call,{type:"function_call_output",call_id:retry.call.call_id,output:'{"agent_id":"second"}'},
+    ...pair("abort","close_agent",{target:"second"},{previous_status:"running"})];
+  const local=send(api,body(twice),verdict);
+  assert.ok(!local.call);
+  assert.equal(local.ledger.pending().length,release.ledger.state.items.length);
+  assert.ok(local.tr.deliveryGaps.length);
+  const checked=send(api,body([...twice,...pair("fresh","exec_command",{cmd:"node --test"},"Exit code: 0")]),verdict);
+  assert.ok(!checked.call);
+  assert.deepEqual(checked.ledger.pending().map(r=>r.id),["R2"]);
+  assert.equal(checked.ledger.state.items[0].by,"local");
+});
 
 test("a completed reviewer is released through the native tool and only unresolved findings get rechecked",()=>{
   const {api,body,pending,returned,step,verdict}=lifecycle("auto-close");
