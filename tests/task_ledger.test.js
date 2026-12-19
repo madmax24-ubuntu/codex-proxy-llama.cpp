@@ -21,7 +21,7 @@ function load() {
   instance.filename=filename;
   instance.paths=Module._nodeModulePaths(path.dirname(filename));
   instance._compile(source.slice(0,source.lastIndexOf('if (process.argv.includes("--selftest"))'))+
-    "module.exports={saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
+    "module.exports={allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
   return instance.exports;
 }
 const file=path.join(root,"attachments","test-id","pasted-text.txt");
@@ -436,14 +436,15 @@ test("reject blanket success, invalidated checks, superficial changes and unveri
   assert.equal(after.pending().length,3);
 });
 
-test("only real runtime checks unlock review, including after handoff",()=>{
+test("missing runtime evidence goes to review, actual observations survive handoff",()=>{
   const api=load();
   const task=user("Полностью замени источник данных, добавь отчёт, проверь выгрузку");
   const input=[task,...edit("change"),...pair("build","exec_command",{cmd:"npm run build"},"Process exited with code 0\nbuilt")];
   const fail=send(api,make(input,"source-gate"),'R1 PASS old -> new data.json {"id":"R1","expected":"x","actual":"x","fallback":false}');
   assert.ok(fail.ledger);
-  assert.ok(!fail.call);
-  assert.match(fail.tr.deliveryGaps.join(" "),/missing real consumer checks for R1/);
+  assert.equal(fail.call?.name,"spawn_agent");
+  assert.match(JSON.parse(fail.call.arguments).message,/missing real consumer checks for R1/);
+  assert.ok(fail.ledger.pending().length);
   const observed=pair("observe","run_js",{code:"return test()"},'{"id":"R1","expected":"live.csv","actual":"live.csv","fallback":false}');
   const ok=send(api,make([...input,...observed],"source-gate"));
   assert.equal(ok.call?.name,"spawn_agent");
@@ -502,8 +503,9 @@ test("a successful build and unrelated tests cannot certify a full visual replac
   const input=[user("Полностью переделай визуал, добавь настройки, проверь результат"),...edit("style"),
     ...pair("tests","exec_command",{cmd:"node --test"},"Process exited with code 0\n1 passed")];
   const rejected=send(api,make(input,"visual-check"));
-  assert.ok(!rejected.call);
-  assert.match(rejected.tr.deliveryGaps.join(" "),/comparison for visual/);
+  assert.equal(rejected.call?.name,"spawn_agent");
+  assert.match(JSON.parse(rejected.call.arguments).message,/comparison for visual/);
+  assert.ok(rejected.ledger.pending().length);
   const proof=pair("view","take_screenshot",{},"saved image");
   assert.equal(send(api,make([...input,...proof],"visual-check")).call?.name,"spawn_agent");
 });
@@ -518,4 +520,122 @@ test("marked test scripts preserve individual exit codes and unrelated failures"
   }
   const other=pair("d","exec_command",{cmd:"node --test different.test.js"},"Process exited with code 1");
   assert.ok(completionProof([...other,...batch("e",0,0)]).includes("failed-tests"));
+});
+
+test("numbered briefs preserve all subitems without turning process constraints into runtime probes",()=>{
+  const intro="Сохрани формат и все ограничения.";
+  const parts=[intro,"1. Данные\n\nПолностью замени провайдер.\n- Сохрани формат.\n- Проверь экспорт.",
+    "2. Проверки\n\nЗапусти тесты.\n- Проверь ошибки.\n- Проверь пустой ввод.",
+    "3. Завершение\n\nНе завершай работу после подключения моделей.\nНе ограничивайся отчётом."];
+  const source=parts.join("\n\n");
+  const l=new TaskLedger(root,"numbered").open({identity:"numbered",source,home:root});
+  assert.deepEqual(l.state.items.map(i=>i.body),parts);
+  assert.deepEqual(l.missingProbes(),["R2"]);
+  assert.ok(parts.every(part=>l.audit().includes(part)));
+});
+
+test("descriptive observations need independent evidence, explicit runtime failures override optimistic reviews",()=>{
+  const l=new TaskLedger(root,"descriptive").open({identity:"data",source:"Полностью замени источник данных",home:root});
+  const run=(id,actual,fallback)=>l.ingest(pair(id,"run_js",{code:"return test()"}, {id:"R1",expected:"primary",actual,fallback}),x=>x.output,()=>false);
+  const proof="R1 PASS consumer.test.js returns all 4 records from primary.csv with fallback disabled";
+  run("desc","primary loaded 4 records",false);
+  assert.equal(l.state.items[0].probe,undefined);
+  assert.equal(l.pending().length,1);
+  l.assess(proof,true);
+  assert.equal(l.pending().length,0);
+  run("failure","default",true);
+  l.assess(proof,true);
+  assert.equal(l.pending().length,1);
+  assert.match(l.pending()[0].evidence,/failed/);
+  run("repair","primary",false);
+  l.assess(proof,true);
+  assert.equal(l.pending().length,0);
+  const patch=(id,file)=>l.ingest(pair(id,"apply_patch",{input:"*** Update File: "+file},"Success. Updated the following files:"),x=>x.output,()=>false);
+  patch("docs","docs/usage.md");
+  assert.equal(l.pending().length,0);
+  assert.equal(l.state.items[0].probe,true);
+  patch("code","src/consumer.js");
+  assert.equal(l.pending().length,1);
+  assert.equal(l.state.items[0].probe,undefined);
+});
+
+test("retries renew on verified progress, not repeated patches or recycled review findings",()=>{
+  const api=load(),b=make([],"adaptive");
+  const source=Array.from({length:10},(_,i)=>(i+1)+". Module "+i+"\n- Test behavior "+i).join("\n\n");
+  const l=new TaskLedger(root,"adaptive").open({identity:"adaptive",source,home:root});
+  api.ledgers.set(b,l);
+  const gap="ledger open: R1,R2,R3";
+  const retry=()=>api.allowLedgerRetry(b,{gap});
+  for(let i=0;i<3;i++) {
+    assert.ok(retry());
+    l.change(["docs/note.md"]);
+  }
+  assert.ok(!retry());
+  l.assess("R1 PASS first.js returns 9 rows\nR2 OPEN missing error handling in parse.js",true);
+  assert.ok(retry());
+  assert.equal(l.state.idleReviews,0);
+  assert.equal(l.state.formatIssue,false);
+  assert.doesNotMatch(l.audit(),/Required output IDs in order, exactly once each: R1,/);
+  l.assess("R2 OPEN missing error handling in parse.js",true);
+  assert.equal(l.state.idleReviews,1);
+  assert.equal(l.state.nudges,1);
+  const report=api.deliveryReport("Готово",b,[gap]);
+  assert.match(report,/R2.*Module 1/);
+  assert.match(report,/parse\.js/);
+  assert.doesNotMatch(report,/Готово|R3|R4/);
+  l.assess("R2 PASS parser.test.js rejects invalid inputs",true);
+  assert.equal(l.state.nudges,0);
+  assert.equal(l.state.idleReviews,0);
+  l.state.missing=true;
+  assert.ok(!retry());
+});
+
+test("an explicit resume renews retries once, replaying the same request does not",()=>{
+  const api=load();
+  const task=user("Исправь экспорт, добавь импорт, проверь результат");
+  const input=[task,...edit("resume-ed")];
+  const thread="retry-resume";
+  function track(input) {
+    const b=make(input,thread);
+    api.trackRequirements(b);
+    return api.ledgers.get(b);
+  }
+  const block=l=>{
+    l.state.nudges=l.state.idleReviews=4;
+    l.dirty=true;
+    l.save();
+  };
+  const initial=track(input);
+  block(initial);
+  const resumed=[...input,user("Продолжай")];
+  const next=track(resumed);
+  assert.equal(next.state.key,initial.state.key);
+  assert.equal(next.state.idleReviews,0);
+  assert.equal(next.state.nudges,0);
+  block(next);
+  assert.equal(track([...resumed,...edit("new-ed")]).state.nudges,4);
+});
+
+test("after stalled reviews an actual repair with a fresh check earns one more review",()=>{
+  const api=load();
+  const task=user("Исправь экспорт, добавь импорт, проверь результат");
+  const input=[task,...edit("revision-a")];
+  const b=make(input,"last-check");
+  api.trackRequirements(b);
+  const l=api.ledgers.get(b);
+  l.state.idleReviews=2;
+  l.state.reviewRevision=l.state.revision;
+  l.state.hadObservation=true;
+  l.dirty=true;
+  l.save();
+  const changed=[...input,...edit("revision-b")];
+  assert.ok(!send(api,make(changed,"last-check")).call);
+  const final=[...changed,...pair("after-fix","run_js",{code:"return test()"},"3 successful round trips")];
+  assert.equal(send(api,make(final,"last-check")).call?.name,"spawn_agent");
+  const retry=make(final,"last-check");
+  api.trackRequirements(retry);
+  const after=api.ledgers.get(retry);
+  after.assess("R1 OPEN export.js still drops leading zeroes",true);
+  after.save();
+  assert.ok(!send(api,make(final,"last-check")).call);
 });

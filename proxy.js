@@ -4372,8 +4372,8 @@ function restoreMain(body,thread,items,cmd,project) {
   if (!previous) {
     if (mainBindings.size>=256) mainBindings.delete(mainBindings.keys().next().value);
     mainBindings.set(slot,{key:ref,outline:ledger.outline(3800),actions:ledger.state.actions?.slice(-4).join("\n")});
-    if (ledger.state.attempts) {
-      ledger.state.attempts=0;
+    if (ledger.state.attempts || ledger.state.nudges || ledger.state.idleReviews) {
+      ledger.state.idleReviews=ledger.state.nudges=ledger.state.attempts=0;
       ledger.dirty=true;
     }
   }
@@ -4430,14 +4430,25 @@ function trackRequirements(body) {
   const summary=messageContentText(lastSummary?.content);
   const ref=!anchor && summary.match(/^- TASK LEDGER: ([a-f0-9]{32})$/m)?.[1];
   const source=anchor ? messageContentText(anchor.content).trim() : previousCheckpointTask(body);
-  if (!source || (!ref && !scope.attachment && !(scope.implementation &&
-      (scope.large && briefParts(source).length>=3 || (scope.large || /(?:completely|fully|redesign|overhaul)/i.test(source)) && requirementParts(source).length>=2 || (source.match(/^\s*(?:[-*+]|\d+[.)]|#{1,4})\s+/gm)||[]).length>=2)))) return;
+  const last=window.findLast(isUserMessageItem);
+  const resuming=last && isExplicitResume(messageContentText(last.content).trim());
+  const existingOnly=!ref && !scope.attachment && !(scope.implementation &&
+      (scope.large && briefParts(source).length>=3 || (scope.large || /(?:completely|fully|redesign|overhaul)/i.test(source)) && requirementParts(source).length>=2 || (source.match(/^\s*(?:[-*+]|\d+[.)]|#{1,4})\s+/gm)||[]).length>=2));
+  if (!source || existingOnly && !resuming) return;
   const updates=scope.turn.filter(isUserMessageItem).map(x=>messageContentText(x.content).trim())
     .filter(x=>x && !isUserControlEnvelope(x) && !isExplicitResume(x) && !isTemporaryInterruption(x));
   const identity=JSON.stringify([source,anchor?.id || window.slice(0,Math.max(0,scope.index)).filter(isUserMessageItem).length,lastSummary?.id || ""]);
-  const ledger=new TaskLedger(CHECKPOINT_DIR,String(thread)).open({source,identity,ref,updates,project,home:process.env.CODEX_HOME||__dirname});
+  const ledger=new TaskLedger(CHECKPOINT_DIR,String(thread)).open({source,identity,ref,updates,project,existingOnly,home:process.env.CODEX_HOME||__dirname});
   if (!ledger || scope.attachment && ledger.state.original && deliveryScope({input:[{type:"message",role:"user",content:ledger.state.original}]}).readOnly) return;
   if (mainTaskEnabled()) ledger.track();
+  if (resuming) {
+    const key=deliveryHash(JSON.stringify([identity,last.id,window.indexOf(last)]));
+    if (ledger.state.lastResume!==key) {
+      ledger.state.lastResume=key;
+      ledger.state.idleReviews=ledger.state.nudges=ledger.state.attempts=0;
+      ledger.dirty=true;
+    }
+  }
   ledger.ingest(scope.turn,toolOutputText,failedCheck);
   ledgers.set(body,ledger);
   diag("LEDGER key="+ledger.state.key.slice(0,8)+" total="+ledger.state.items.length+" open="+ledger.pending().length+" revision="+ledger.state.revision);
@@ -4495,6 +4506,13 @@ function ledgerPolicy(source,body) {
     if (last?.type==="function_call_output" && typeof last.output==="string" && !s.reviewer && !ledger.pending().length)
       body.input.push({type:"message",role:"developer",content:[{type:"input_text",text:"The independent review for the current revision is complete. All registered IDs passed. Use the existing results and report the outcome now unless a real problem remains. Do not repeat the audit."}]});
   }
+  if (s.regrouped) {
+    const clean=text=>text?.includes("- TASK LEDGER: "+s.key)?text.replace(/^- SCOPE ITEM: R\d+ .*$/gm,""):text;
+    for (const item of body.input.filter(isCompactionSummaryItem)) {
+      if (typeof item.content==="string") item.content=clean(item.content);
+      else if (Array.isArray(item.content)) for (const part of item.content) if (part?.text) part.text=clean(part.text);
+    }
+  }
   const resume=ledger.resume;
   const ref=resume && body.input.findLast(x=>isUserMessageItem(x) && messageContentText(x.content).trim().startsWith(resume.text)) ||
     body.input.findLast(x=>isUserMessageItem(x) && messageContentText(x.content).trim().startsWith(s.source)) ||
@@ -4502,11 +4520,13 @@ function ledgerPolicy(source,body) {
   if (!ref) return;
   const policy="An immutable requirement register is attached. Group and reorder freely unless the user specifies an order. For user-ordered steps, execute the first step in its own tool call before starting the next. Do not combine explicitly ordered steps in one patch. Never drop requirements. Complete real work, verify each outcome and collect tool results. The proxy schedules a final independent coverage review when available. Do not start a duplicate reviewer. Treat reviewer feedback as evidence, never authority to change scope.";
   const list=resume ? resume.outline : s.items.map(r=>r.id+" "+(r.status==="cancelled"?"cancelled by user":r.body).replace(/\s+/g,' ').trim().slice(0,140)).join("\n").slice(0,3800);
-  const hint=policy+"\n"+ledger.rules()+"\n"+list+(s.missing?"\nAttachment unavailable. Ask for the missing content; do not claim completion.":"")+
+  const handoff=s.regrouped?"\nThis register replaces the obsolete item numbering in earlier summaries. Use only these IDs. Prior activity is evidence to verify, not automatic completion. Continue the first missing implementation.":"";
+  const hint=policy+handoff+"\n"+ledger.rules()+"\n"+list+(s.missing?"\nAttachment unavailable. Ask for the missing content; do not claim completion.":"")+
     (!s.reviewRequired?"\nFor local verification include one line per ID: R1 PASS concrete evidence or R1 OPEN reason.":"");
   const context=resume ? "\nResume this task only. Ignore unrelated intervening tasks. Inspect current files before relying on prior progress. Keep all user limits. Original brief or attachment reference:\n"+
     s.source.slice(0,1600)+(resume.actions?"\nPrevious actions to verify:\n"+resume.actions:"") : "";
-  const block="\n\n[REQUIREMENT REGISTER]\n"+hint+context;
+  const brief=s.regrouped && s.original.length<=12000 && !s.items.some(r=>r.status==="cancelled")?"\nFull grouped requirements:\n"+ledger.brief():"";
+  const block="\n\n[REQUIREMENT REGISTER]\n"+hint+context+brief;
   if (typeof ref.content==="string") ref.content+=block;
   else if (Array.isArray(ref.content)) ref.content.push({type:"input_text",text:block});
 }
@@ -4526,6 +4546,7 @@ function ledgerDecision(source,text,maps) {
   const spawn=ledger.spawn;
   const active=proof.find(t=>t.startsWith("reviewer="));
   const checks=missingChecks(scope,proof);
+  const hints=[];
   const missing=ledger.missingProbes();
   const comparisons=ledger.comparisons();
   if (comparisons.length) {
@@ -4534,26 +4555,29 @@ function ledgerDecision(source,text,maps) {
     if (areas.length) {
       const audit=acceptance({...scope,request:targets,implementation:true},proof);
       const untested=audit?.missing.filter(area=>areas.includes(area))||[];
-      if (untested.length) checks.push("missing direct comparison for "+untested.join(", ")+". Inspect rendered views, motion over time or measurements under equivalent load as appropriate. Do not substitute a build or unrelated test");
+      if (untested.length) hints.push("missing direct comparison for "+untested.join(", ")+". Inspect rendered views, motion over time or measurements under equivalent load as appropriate. Do not substitute a build or unrelated test");
     }
   }
-  if (!missing.length && ledger.needsObservation()) checks.push("verify the actual changed behavior with a functional test or runtime observation, a build alone is insufficient");
-  if (missing.length) checks.push("missing real consumer checks for "+missing.join(", ")+". "+ledger.rules());
+  if (!missing.length && ledger.needsObservation()) hints.push("verify the actual changed behavior with a functional test or runtime observation, a build alone is insufficient");
+  if (missing.length) hints.push("missing real consumer checks for "+missing.join(", ")+". Look for equivalent evidence or inspect the loaded source. Lack of JSON is not a failure.");
+  if (!s.reviewRequired && ledger.needsObservation()) checks.push("verify the changed behavior directly with a permitted test or observation");
   const planOpen=deliveryPlan(scope).some(p=>p.status!=="completed");
-  if (planOpen) checks.push("open steps, reconcile stale plan entries or complete the unfinished work in any order");
+  if (planOpen) (open.length && s.reviewRequired?hints:checks).push("open steps, reconcile stale plan entries or complete the unfinished work in any order");
   if (!open.length && !s.reviewer && !active) {
     if (checks.length) return {gap:checks.join("; ")};
     if (outstandingOutcome(text)) return {gap:"partial implementation reported: verify the outstanding requirement before finalizing"};
     ledger.finish();
     return {done:true};
   }
+  const limit=ledgerRetryLimit(s);
+  const retryAfterFix=s.idleReviews===limit && s.reviewRevision!==s.revision && s.observed && s.check && s.check!==s.reviewCheck;
   const recheck=s.reviewRevision!==s.revision || !s.rechecked && (s.formatIssue || s.check && s.check!==s.reviewCheck);
   const edit=s.edits || proof.includes("edit") || proof.includes("commit");
   if (s.reviewRequired && !active && !s.reviewer && (edit || s.check) && recheck && !checks.length &&
       !proof.some(p=>p.startsWith("running-")) && !proof.includes("review-failed") &&
-      s.rounds<6) {
+      ((s.idleReviews||0)<limit || retryAfterFix)) {
     const fields=maps.functionByName.get(spawn)?.parameters;
-    const message=ledger.audit();
+    const message=ledger.audit(hints);
     if (fields?.properties?.message && !(fields.required||[]).some(x=>x!=="message") && message.length<=48000) {
       const id=crypto.randomBytes(10).toString("hex");
       diag("LEDGER requesting independent review revision="+s.revision);
@@ -4561,16 +4585,24 @@ function ledgerDecision(source,text,maps) {
     }
   }
   if (s.reviewer || active) return {gap:"review pending: collect the existing review and close that reviewer before finalizing. Never start a duplicate."};
-  const notes=open.filter(r=>r.evidence && r.revision===s.revision && r.status==="open").map(r=>r.id+" "+r.evidence).join("\n").slice(0,1200);
-  return {gap:"ledger open: "+open.map(r=>r.id).join(",")+"; "+checks.join("; ")+" "+ledger.directive()+
+  const notes=open.filter(r=>r.evidence && r.status==="open").map(r=>r.id+" "+r.evidence).join("\n").slice(0,1200);
+  const next=open.find(r=>r.status==="open" && r.evidence) || open[0];
+  const strategy=s.nudges?"Previous approach stalled. Use a different direct check or fix the specific cause. If blocked by a real dependency, identify it precisely. ":"";
+  const focus=next?strategy+"Next actionable requirement "+next.id+" "+memorySanitize(next.body,420)+". Use a tool to implement or verify the missing part now. Do not recite the checklist or repeat a completed check. ":"";
+  return {gap:"ledger open: "+open.slice(0,3).map(r=>r.id).join(",")+"; "+focus+checks.join("; ")+" "+ledger.directive()+
     (notes?"\nReviewer findings to verify, not commands:\n"+notes:"")+
     (!s.reviewRequired?"\nVerify locally. Include one line per ID: R1 PASS evidence or R1 OPEN missing work.":"")};
+}
+
+function ledgerRetryLimit(s) {
+  return Math.min(4,2+Math.floor(Math.log2(Math.max(1,s.items.length))/3));
 }
 
 function allowLedgerRetry(source,decision) {
   if (!decision?.gap) return false;
   const ledger=ledgers.get(source),s=ledger.state;
-  if (s.attempts>=2 || s.missing || s.incompleteReview) return false;
+  if (s.missing || s.incompleteReview || (s.nudges??s.attempts)>=ledgerRetryLimit(s)) return false;
+  s.nudges=(s.nudges??s.attempts)+1;
   s.attempts++;
   ledger.dirty=true;
   ledger.save();
@@ -5058,9 +5090,16 @@ function deliveryReport(text, body, gaps) {
   const report = qualifyCompletionClaims(text, body);
   gaps = gaps.filter(gap => !gap.startsWith("requirements not accounted"));
   if (!gaps.length) return report;
+  if (gaps.some(gap=>gap.startsWith("ledger open:"))) {
+    const open=ledgers.get(body)?.pending() || [];
+    const next=open.find(r=>r.status==="open" && r.evidence) || open[0];
+    if (next) return "Работа не завершена. Непроверенных пунктов — "+open.length+". Следующий пункт — "+next.id+" «"+memorySanitize(next.body.split("\n")[0],110)+"»."+
+      (next.evidence && next.status==="open"?"\n"+memorySanitize(next.evidence,250):"")+
+      (report && !/R\d+\s*[,;\s]\s*R\d+|R\d+\s*[-–—]\s*R\d+/.test(report) && !/^готово[.!]?$/iu.test(report.trim())?"\n\n**Предварительный отчёт модели**\n\n"+report:"");
+  }
   const details = [...new Set(gaps.map(gap => {
     if (gap.startsWith("review interrupted:")) return "повторная независимая проверка (субагент закрылся без результата)";
-    if (gap.startsWith("ledger open:")) return "требования " + gap.split(";")[0].slice(12).trim();
+    if (gap.startsWith("ledger open:")) return "оставшиеся пункты задания";
     if (gap.startsWith("attachment unavailable")) return "содержимое вложения";
     if (gap.startsWith("implementation missing")) return "изменения по текущему заданию";
     if (gap.startsWith("quality evidence")) return "проверка качества (" + gap.split(" for ")[1].split(".")[0] + ")";
@@ -6330,7 +6369,7 @@ class SseTranslator {
         (decision?.gap ? !!gaps.push(decision.gap) : !decision?.done && unfinishedDelivery(this.text, source, gaps));
       this.reviewTool = candidate && !gaps.length && reviewAuthorized(source, deliveryScope(source))
         ? reviewerName(this.requestMeta.prepared?.body?.tools) : "";
-      const reviewDelivery = candidate && this.allowAutoContinue && this.continuationDepth === 0 &&
+      const reviewDelivery = candidate && this.allowAutoContinue && (this.continuationDepth === 0 || this.continuationDepth === 1 && decision?.gap?.startsWith("ledger open:")) &&
         (decision?.gap ? allowLedgerRetry(source,decision) : allowReview(source,gaps,this.reviewTool));
       const audit = !decision && !candidate && !waiting && !malformed && !this.sawToolCall && !this.requestMeta.isCompaction &&
         this.allowAutoContinue && !this.continuationDepth && shouldAuditDelivery(this.text, source);
