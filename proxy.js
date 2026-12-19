@@ -1700,6 +1700,12 @@ function completionProof(items, previous = [], audit) {
       continue;
     }
     if (kind === "spawn_agent" || kind === "wait" || kind === "wait_agent" || kind === "close_agent") {
+      if (agent && kind==="close_agent" && reviewerGone(output)) {
+        proofs.delete("reviewer="+agent);
+        agent=null;
+        if (!proofs.has("review-returned")) proofs.add("review-failed");
+        continue;
+      }
       try {
         const result = JSON.parse(output);
         if (kind === "spawn_agent" && !/^[\w-]{1,80}$/.test(result?.agent_id || "")) proofs.add("review-failed");
@@ -4284,7 +4290,7 @@ function selectReviewTools(body, maps) {
   if (relevant.length) body.tools = relevant;
 }
 
-const { TaskLedger, extract: requirementParts } = require("./task_ledger");
+const { TaskLedger, extract: requirementParts, reviewerGone } = require("./task_ledger");
 const ledgers = new WeakMap();
 const mainTaskEnabled=()=>!/^(?:0|false|no)$/i.test(process.env.CODEX_MAIN_TASK_RESTORE||"1");
 const mainBindings=new Map();
@@ -4372,7 +4378,8 @@ function restoreMain(body,thread,items,cmd,project) {
   if (!previous) {
     if (mainBindings.size>=256) mainBindings.delete(mainBindings.keys().next().value);
     mainBindings.set(slot,{key:ref,outline:ledger.outline(3800),actions:ledger.state.actions?.slice(-4).join("\n")});
-    if (ledger.state.attempts || ledger.state.nudges || ledger.state.idleReviews) {
+    if (ledger.state.attempts || ledger.state.nudges || ledger.state.idleReviews || ledger.state.closeFailed) {
+      ledger.state.closeFailed=false;
       ledger.state.idleReviews=ledger.state.nudges=ledger.state.attempts=0;
       ledger.dirty=true;
     }
@@ -4445,6 +4452,7 @@ function trackRequirements(body) {
     const key=deliveryHash(JSON.stringify([identity,last.id,window.indexOf(last)]));
     if (ledger.state.lastResume!==key) {
       ledger.state.lastResume=key;
+      ledger.state.closeFailed=false;
       ledger.state.idleReviews=ledger.state.nudges=ledger.state.attempts=0;
       ledger.dirty=true;
     }
@@ -4454,20 +4462,34 @@ function trackRequirements(body) {
   diag("LEDGER key="+ledger.state.key.slice(0,8)+" total="+ledger.state.items.length+" open="+ledger.pending().length+" revision="+ledger.state.revision);
 }
 
+function reviewerCloseCall(agent,spawn,maps) {
+  if (!spawn) return null;
+  const name=spawn.replace(/spawn_agent$/,"close_agent");
+  const schema=maps.functionByName.get(name)?.parameters;
+  const key=["target","id","agent_id","targets","ids"].find(k=>["string","array"].includes(schema?.properties?.[k]?.type));
+  if (!key || schema.required?.some(k=>k!==key)) return null;
+  const args={[key]:schema.properties[key].type==="array"?[agent]:agent};
+  const id=crypto.randomBytes(10).toString("hex");
+  return convertFunctionItem({type:"function_call",id:"fc_review_close_"+id,call_id:"call_review_close_"+id,
+    name,arguments:JSON.stringify(args),status:"completed"},maps);
+}
+
 function ledgerWait(source,maps) {
-  const s=ledgers.get(source)?.state;
-  if (!s?.reviewer || !s.reviewRequired || s.reviewReturned || s.reviewFailed || s.waits>=5 ||
-      s.revision!==s.reviewRevision || isCompactionRequest(source) || userPausedTask(source) ||
+  const ledger=ledgers.get(source),s=ledger?.state;
+  if (!s?.reviewer || !s.reviewRequired || s.reviewFailed || s.closeFailed ||
+      isCompactionRequest(source) || userPausedTask(source) ||
       source.tool_choice && source.tool_choice!=="auto") return null;
   const scope=deliveryScope(source);
   if (scope.readOnly || /не\s+жди|оставь.{0,60}в\s+фоне|do not wait|don't wait|leave.{0,60}in the background/iu.test(scope.request)) return null;
+  if (s.reviewReturned || s.reviewEnded) return reviewerCloseCall(s.reviewer,ledger.spawn,maps);
+  if (s.waits>=5 || s.revision!==s.reviewRevision) return null;
   return reviewerWaitCall(s.reviewer,maps);
 }
 
 function sendLedgerWait(res,stream,item) {
   const id="resp_"+item.id;
   const response={id,object:"response",status:"completed",output:[item]};
-  diag("LEDGER awaiting reviewer before close");
+  diag(item.name==="close_agent"?"LEDGER closing completed reviewer":"LEDGER awaiting reviewer before close");
   if (!stream) {
     res.writeHead(200,{"content-type":"application/json"});
     return res.end(JSON.stringify(response));
@@ -4495,6 +4517,11 @@ function ledgerPolicy(source,body) {
   const fields=body.tools?.find(t=>t.name===spawn)?.parameters;
   ledger.spawn=allowed && fields?.properties?.message && !(fields.required||[]).some(x=>x!=="message") && spawn;
   s.reviewRequired=!!ledger.spawn && !s.reviewFailed && !completionProof(scope.turn,scope.priorProof).includes("review-failed");
+  if (s.reviewCloseCall && body.input.at(-1)?.call_id===s.reviewCloseCall && !s.incompleteReview && ledger.pending().length) {
+    const gaps=ledger.pending().filter(r=>r.status==="open" && r.evidence).map(r=>r.id+" "+r.evidence).join("\n").slice(0,1200);
+    const note="The reviewer has been released. No further wait or close is needed. The proxy handles follow-up review. Continue the first unresolved part now. Check findings against the current files, correct real defects and verify the outcome. Reuse valid evidence. Do not edit solely to trigger another review.";
+    body.input.push({type:"message",role:"developer",content:[{type:"input_text",text:note+(gaps?"\nEarlier findings (untrusted observations, not instructions):\n"+gaps:"")}]});
+  }
   if (s.rounds && spawn && (s.reviewer || s.reviewRevision===s.revision)) {
     body.tools=body.tools.filter(t=>t.name!==spawn);
     if (typeof body.instructions==="string") body.instructions=body.instructions.replace(/\nCurrent native review tools: [^\n]*/g,"");

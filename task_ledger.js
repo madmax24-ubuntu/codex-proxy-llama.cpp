@@ -261,6 +261,13 @@ function rows(text,offset=0) {
   return extract(text).map((body,i)=>({id:"R"+(offset+i+1),body,status:"open"}));
 }
 
+function reviewerGone(output) {
+  const data=args(output);
+  if (data?.previous_status!=null) return false;
+  const message=data?.error?.message || data?.error || data?.message || output;
+  return /(?:\b(?:agent|thread)\b.{0,110}\b(?:not found|does not exist|already closed)\b|\bno (?:such )?agent (?:found|with id)\b)/i.test(String(message));
+}
+
 class TaskLedger {
   constructor(dir,thread) {
     this.dir=path.join(dir,"requirements",hash(thread));
@@ -467,17 +474,19 @@ class TaskLedger {
         s.observed=true;
         s.check=key;
       }
-      if (name==="spawn_agent" && String(item.call_id).startsWith("call_ledger_")) {
+      const native=(!call.namespace || /^multi_agent_v\d+$/.test(call.namespace)) && /^(?:multi_agent_v\d+__)?(?:spawn_agent|wait|wait_agent|close_agent)$/.test(call.name);
+      if (native && name==="spawn_agent" && String(item.call_id).startsWith("call_ledger_")) {
         s.rechecked=s.reviewRevision===s.revision;
         s.reviewRevision=s.revision;
         s.reviewCheck=s.check;
         s.attempts=0;
         s.rounds++;
         s.waits=0;
-        s.reviewReturned=false;
+        s.reviewEnded=s.closeFailed=s.reviewReturned=false;
+        delete s.reviewCloseCall;
         if (/^[\w-]{1,100}$/.test(data?.agent_id||"")) s.reviewer=data.agent_id;
         else s.reviewFailed=true;
-      } else if (s.reviewer && /^(?:wait|wait_agent|close_agent)$/.test(name)) {
+      } else if (native && s.reviewer && /^(?:wait|wait_agent|close_agent)$/.test(name)) {
         const ids=a?.targets??a?.ids??a?.target??a?.id??a?.agent_id;
         if (![ids].flat().includes(s.reviewer)) continue;
         const status=name==="close_agent"?data?.previous_status:data?.status?.[s.reviewer];
@@ -485,17 +494,24 @@ class TaskLedger {
           s.waits=(s.waits||0)+1;
           if (!s.reviewReturned && (status?.failed || status?.errored || /^(?:failed|errored|shutdown|not_found)$/i.test(String(status)) || !data?.timed_out && !status)) s.reviewFailed=true;
         }
-        if (!s.reviewReturned && typeof status?.completed==="string" && s.reviewRevision===s.revision) {
+        const completed=typeof status?.completed==="string";
+        if (completed) s.reviewEnded=true;
+        if (!s.reviewReturned && completed && s.reviewRevision===s.revision) {
           this.assess(status.completed,true);
           s.reviewReturned=true;
         }
         if (name==="close_agent") {
+          if (status==null && !reviewerGone(out)) {
+            s.closeFailed=true;
+            continue;
+          }
+          s.reviewCloseCall=item.call_id;
           delete s.reviewer;
           if (!s.reviewReturned && s.reviewRevision===s.revision) {
             s.reviewFailed=true;
             s.incompleteReview=true;
           }
-          s.reviewReturned=false;
+          s.reviewEnded=s.closeFailed=s.reviewReturned=false;
         }
       } else if (name==="apply_patch" && !bad && /Success\. Updated|patch applied|Exit code:\s*0/i.test(out)) {
         this.change(patchFiles(call,a,out));
@@ -545,4 +561,4 @@ class TaskLedger {
   }
 }
 
-module.exports={TaskLedger,attachmentText,extract};
+module.exports={TaskLedger,attachmentText,extract,reviewerGone};

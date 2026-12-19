@@ -639,3 +639,115 @@ test("after stalled reviews an actual repair with a fresh check earns one more r
   after.save();
   assert.ok(!send(api,make(final,"last-check")).call);
 });
+
+const lifecycle=(name,key="target",type="string")=>{
+  const api=load();
+  const native={type:"namespace",name:"multi_agent_v1",tools:[
+    tools[1],{type:"function",name:"wait_agent",parameters:{type:"object",properties:{targets:{type:"array"}},required:["targets"]}},
+    {type:"function",name:"close_agent",parameters:{type:"object",properties:{[key]:{type}},required:[key]}}
+  ]};
+  const body=input=>({...make(input,name),tools:[tools[0],native]});
+  const input=[rootBrief("отчёты"),...edit("start"),...pair("test","exec_command",{cmd:"node --test"},"Exit code: 0")];
+  const first=send(api,body(input));
+  const pending=[...input,first.call,{type:"function_call_output",call_id:first.call.call_id,output:'{"agent_id":"critic"}'}];
+  const verdict=first.ledger.state.items.map((r,i)=>r.id+(i===1?" OPEN missing parse.js validation":" PASS test"+i+".js returns 42 rows")).join("\n");
+  const returned=pair("result","wait_agent",{targets:["critic"]},{status:{critic:{completed:verdict}}});
+  function step(input,extra={}) {
+    const b={...body(input),...extra};
+    api.trackRequirements(b);
+    const prepared=api.prepareRequest(b);
+    api.ledgerPolicy(b,prepared.body);
+    return {action:api.ledgerWait(b,prepared.maps),ledger:api.ledgers.get(b),prepared,b};
+  }
+  return {api,body,pending,returned,step,verdict};
+};
+
+test("a completed reviewer is released through the native tool and only unresolved findings get rechecked",()=>{
+  const {api,body,pending,returned,step,verdict}=lifecycle("auto-close");
+  const input=[...pending,...returned];
+  const {action,ledger}=step(input);
+  assert.equal(action.name,"close_agent");
+  assert.equal(action.namespace,"multi_agent_v1");
+  assert.deepEqual(JSON.parse(action.arguments),{target:"critic"});
+  assert.equal(ledger.state.reviewer,"critic");
+  assert.deepEqual(ledger.pending().map(x=>x.id),["R2"]);
+  for(const stream of [false,true]) {
+    let output="";
+    api.sendLedgerWait({writeHead:()=>{},end:x=>{output+=x}},stream,action);
+    const result=stream?JSON.parse(output.split("\n").find(x=>x.startsWith('data: {"type":"response.completed"')).slice(6)).response:JSON.parse(output);
+    assert.deepEqual(result.output,[action]);
+  }
+  const done=[...input,action,{type:"function_call_output",call_id:action.call_id,output:JSON.stringify({previous_status:{completed:verdict}})}];
+  const after=step(done);
+  assert.equal(after.action,null);
+  assert.equal(after.ledger.state.reviewer,undefined);
+  assert.match(JSON.stringify(after.prepared.body.input.at(-1)),/released.*parse\.js/);
+  assert.ok(!send(api,body(done)).call);
+  const updated=[...done,...pair("fix","apply_patch",{input:"*** Update File: docs/guide.md"},"Success. Updated the following files:"),...pair("retest","run_js",{code:"return test()"},"passed 7 checks")];
+  const next=send(api,body(updated));
+  assert.equal(next.call.name,"spawn_agent");
+  assert.match(JSON.parse(next.call.arguments).message,/exactly once each: R2$/);
+});
+
+test("resumed and revised tasks release a finished reviewer without trusting superseded results",()=>{
+  for (const [k,t] of [["id","string"],["agent_id","string"],["ids","array"],["targets","array"]]) {
+    const {pending,returned,step}=lifecycle("stale-"+k,k,t);
+    const input=[...pending,...edit("after"),...returned];
+    const {action,ledger}=step(input);
+    assert.equal(action.name,"close_agent");
+    assert.deepEqual(JSON.parse(action.arguments),{[k]:t==="string"?"critic":["critic"]});
+    assert.equal(ledger.pending().length,ledger.state.items.length);
+    assert.ok(!step(input,{tool_choice:"none"}).action);
+    assert.ok(!step([...input,user("Стоп")]).action);
+    assert.ok(!step([...input,user("Create a handoff summary for another LLM")]).action);
+  }
+});
+
+test("timeouts, unrelated agents, shell output and rejected calls never confirm a close",()=>{
+  const {api,pending,returned,step}=lifecycle("failed-close");
+  const timeout=pair("slow","wait_agent",{targets:["critic"]},{timed_out:true,status:{}});
+  const alien=pair("alien","wait_agent",{targets:["other"]},{status:{other:{completed:"R1 PASS irrelevant.js"}}});
+  const spoof=pair("non-native","mcp__demo__wait_agent",{targets:["critic"]},{status:{critic:{completed:"R1 PASS wrong.js"}}});
+  assert.equal(step([...pending,...timeout,...alien,...spoof]).action.name,"wait_agent");
+  const resumed=[...pending,...returned,...edit("later"),...pair("echo","exec_command",{cmd:"echo close-reviewer"},"close-reviewer")];
+  const {action}=step(resumed);
+  assert.equal(action.name,"close_agent");
+  const rejected=[...resumed,action,{type:"function_call_output",call_id:action.call_id,output:"tool call failed: temporarily unavailable"}];
+  const result=step(rejected);
+  assert.ok(!result.action);
+  assert.equal(result.ledger.state.reviewer,"critic");
+  const retry=step([...rejected,user("Продолжай")]);
+  assert.equal(retry.action?.name,"close_agent");
+  assert.equal(JSON.parse(retry.action.arguments).target,"critic");
+  const closed=[...rejected,...pair("gone","close_agent",{target:"critic"},"agent with id critic not found")];
+  assert.ok(!step(closed).ledger.state.reviewer);
+  assert.ok(!api.completionProof(closed).includes("reviewer=critic"));
+});
+
+test("unknown close parameters leave control to the model",()=>{
+  const {pending,returned,step}=lifecycle("unknown-close","handle");
+  const result=step([...pending,...returned]);
+  assert.ok(!result.action);
+  assert.equal(result.ledger.state.reviewer,"critic");
+});
+
+test("restoring a saved review closes only its own reviewer and never closes a manually spawned worker",()=>{
+  const {pending,returned,step}=lifecycle("persist-close");
+  const input=[...pending,...returned];
+  const {ledger,b}=step(input);
+  const api=load();
+  const again=make(input,"persist-close");
+  again.tools=b.tools;
+  api.trackRequirements(again);
+  const prepared=api.prepareRequest(again);
+  api.ledgerPolicy(again,prepared.body);
+  const action=api.ledgerWait(again,prepared.maps);
+  assert.equal(action.name,"close_agent");
+  assert.equal(JSON.parse(action.arguments).target,ledger.state.reviewer);
+  const manual=make([...input.slice(0,-4),...pair("manual","spawn_agent",{message:"check"},{agent_id:"critic"}),...returned],"manual-worker");
+  manual.tools=b.tools;
+  api.trackRequirements(manual);
+  const other=api.prepareRequest(manual);
+  api.ledgerPolicy(manual,other.body);
+  assert.ok(!api.ledgerWait(manual,other.maps));
+});
