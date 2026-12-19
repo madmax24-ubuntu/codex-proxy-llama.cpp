@@ -9,15 +9,31 @@ const args = raw => {
   try { return typeof raw === "string" ? JSON.parse(raw) : raw || {}; } catch { return {}; }
 };
 
+function markdownLine(line) {
+  let value=line.trim();
+  if (/^#{1,6}\s/.test(value)) value=value.replace(/^#{1,6}\s+/,"").replace(/\s+#+$/,"");
+  for (let i=0;i<3 && /[*_]/.test(value);i++) {
+    const next=value.replace(/(?<![\p{L}\d\\*_])(\*{1,3}|_{1,3})(?!\s)([^\r\n]{1,512}?)(?<!\s)\1(?![\p{L}\d*_])/gu,"$2");
+    if (next===value) break;
+    value=next;
+  }
+  return value;
+}
+
+function markdownIntent(text) {
+  const raw=String(text||"").trim();
+  if (!raw || !/[*_#\x60~]|(?:^|\n)\s*(?:[-+]|\d{1,3}[.)])\s/.test(raw)) return raw;
+  return protectCode(raw,()=>"\uFFFC").split(/\r?\n/).map(line=>markdownLine(line).replace(/^(?:[-+*]|\d{1,3}[.)])\s+/,"")).join("\n");
+}
+
 function numberedSections(text) {
   const starts=[];
-  let fenced=false, offset=0;
+  let offset=0;
   const lines=text.split("\n");
   for (let i=0;i<lines.length;i++) {
     const line=lines[i];
-    if (/^\s*(?:\x60{3}|~~~)/.test(line)) fenced=!fenced;
-    if (!fenced && /^\s{0,3}\d{1,3}[.)]\s+\S/.test(line) && line.length<=140 &&
-        (!lines[i+1]?.trim() || /^[ \t]*(?:[-*+] |[^\d\s])/.test(lines[i+1]))) starts.push(offset);
+    if (line.length<=160 && !/^\s{4}/.test(line) && /^\d{1,3}[.)]\s+\S/.test(markdownLine(line)) &&
+        !/^\d{1,3}[.)]\s+\S/.test(markdownLine(lines[i+1]||""))) starts.push(offset);
     offset+=line.length+1;
   }
   if (starts.length<2) return;
@@ -30,13 +46,34 @@ function numberedSections(text) {
 function extract(text) {
   const clean = text.trim();
   if (!clean) return [];
-  let fence = false;
-  const lines = clean.split(/\r?\n/);
-  const headings = lines.map(line => {
-    if (/^\s*(?:\x60{3}|~~~)/.test(line)) fence = !fence;
-    return fence ? 0 : /^(#{1,4})\s+\S/.exec(line)?.[1].length || 0;
-  });
-  const level = [1,2,3,4].find(n => headings.filter(x => x === n).length > 1);
+  const code=[];
+  const masked=protectCode(clean,value=>"\x01"+(code.push(value)-1)+"\x02");
+  const parts=extractParts(masked);
+  return code.length?parts.map(part=>part.replace(/\x01(\d+)\x02/g,(token,i)=>code[i]??token)):parts;
+}
+
+function protectCode(clean,keep) {
+  if (!/[\x60~]/.test(clean)) return clean;
+  const lines=clean.split("\n");
+  const masked=[];
+  for (let i=0;i<lines.length;i++) {
+    const fence=/^ {0,3}(\x60{3,}|~{3,})/.exec(lines[i])?.[1];
+    if (!fence) {
+      masked.push(lines[i].replace(/(?<!\x60)(\x60{1,2})(?!\x60)(.+?)(?<!\x60)\1(?!\x60)/g,keep));
+      continue;
+    }
+    const start=i;
+    const end=new RegExp("^ {0,3}"+fence[0]+"{"+fence.length+",}\\s*$");
+    while (++i<lines.length && !end.test(lines[i])) {}
+    masked.push(keep(lines.slice(start,i+1).join("\n")));
+  }
+  return masked.join("\n");
+}
+
+function extractParts(clean) {
+  const lines=clean.split(/\r?\n/);
+  const headings=lines.map(line=>/^ {0,3}(#{1,6})\s+\S/.exec(line)?.[1].length||0);
+  const level = [1,2,3,4,5,6].find(n => headings.filter(x => x === n).length > 1);
   if (level) {
     const sections = [];
     let start = 0;
@@ -49,7 +86,7 @@ function extract(text) {
   }
   const sections=numberedSections(clean);
   if (sections) return sections;
-  const parts = clean.split(/\n(?=\s*(?:[-*+] |\d+[.)]\s))|(?<=;)\s+|(?<!\d\.)(?<=[.!?])\s+(?=[А-ЯA-Z])/u);
+  const parts = clean.split(/\n(?=\s*(?:[-*+] |(?:\*{1,3}|_{1,3})?\d+[.)](?:\*{1,3}|_{1,3})?\s))|(?<=;)\s+|(?<!\d\.)(?<=[.!?])\s+(?=[А-ЯA-Z])/u);
   return parts.flatMap(clauses);
 }
 
@@ -338,7 +375,7 @@ class TaskLedger {
       if (!update || s.updates.includes(update) || update===s.source) continue;
       s.updates.push(update);
       s.idleReviews=s.nudges=0;
-      const cancel = /^(?:отмени|исключи|убери из задания|cancel|drop|exclude)\s+(?:пункт\s+)?(R\d+)[.!]?$/i.exec(update);
+      const cancel = /^(?:отмени|исключи|убери из задания|cancel|drop|exclude)\s+(?:пункт\s+)?(R\d+)[.!]?$/i.exec(markdownIntent(update));
       const item=cancel && s.items.find(r=>r.id===cancel[1].toUpperCase());
       if (item) item.status="cancelled";
       else s.items.push(...rows(update,s.items.length));
@@ -561,4 +598,4 @@ class TaskLedger {
   }
 }
 
-module.exports={TaskLedger,attachmentText,extract,reviewerGone};
+module.exports={TaskLedger,attachmentText,extract,reviewerGone,markdownIntent};

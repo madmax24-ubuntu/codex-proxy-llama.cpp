@@ -2099,8 +2099,8 @@ function isUserControlEnvelope(text) {
 }
 
 function isContinuationOnlyUserUpdate(text) {
-  if (/^(?:отмени|исключи|убери из задания|cancel|drop|exclude)\s+(?:пункт\s+)?R\d+[.!]?$/iu.test(String(text||"").trim())) return true;
-  const value = String(text || "").trim();
+  const value = markdownIntent(text);
+  if (/^(?:отмени|исключи|убери из задания|cancel|drop|exclude)\s+(?:пункт\s+)?R\d+[.!]?$/iu.test(value)) return true;
   if (!value) return false;
   if (/^(?:продолжай|продолжи|также|дополнительно|и ещё|и еще|не забывай(?:те)?|не забудь(?:те)?|помни(?:те)?|keep in mind|remember to|don[’']t forget|continue|resume)(?=\s|[,.:!]|$)/iu.test(value)) return true;
   if (value.length > 700) return false;
@@ -2251,7 +2251,7 @@ function taskLimits(text) {
     commit: /^(?:не\s+(?:коммить|делай\s+коммит(?:ы)?)|коммит(?:ы)?\s+(?:не\s+делай|можно\s+делать)|можно\s+сделать\s+коммит|(?:do not|don't|you may)\s+commit|no commits?)$/iu,
     index: /^(?:(?:граф|индекс)\s+(?:не\s+обновляй|можно\s+обновить)|(?:не\s+обновляй|можно\s+обновить)\s+(?:граф|индекс)|(?:do not|don't|you may)\s+(?:reindex|refresh the index)|no reindex)$/iu
   };
-  return String(text || "").split(/[,;.!?\n]+/).flatMap(part => {
+  return markdownIntent(text).split(/[,;.!?\n]+/).flatMap(part => {
     const clause = part.trim().replace(/^(?:(?:но|и|пока|только|теперь|but|and|now)\s+)+/iu, "");
     const match = Object.entries(operations).find(([, pattern]) => pattern.test(clause));
     return match ? [{ operation: match[0], text: clause }] : [];
@@ -2259,7 +2259,7 @@ function taskLimits(text) {
 }
 
 function isScopeOnlyUpdate(text) {
-  const clauses = String(text || "").split(/[,;.!?\n]+/).filter(part => part.trim());
+  const clauses = markdownIntent(text).split(/[,;.!?\n]+/).filter(part => part.trim());
   return clauses.length > 0 && clauses.every(part => taskLimits(part).length > 0);
 }
 
@@ -3648,14 +3648,14 @@ function normalizeReasoningEffort(body, original = body) {
 const RESUME_CONTINUATION_DIRECTIVE = "Продолжай работу над задачей с ближайшего разрешённого шага. Если шаг известен, начни с действия без пересказа, нового плана или просьбы продолжать. Сохраняй ограничения пользователя. Задавай конкретный вопрос только если без ответа нельзя продвинуться безопасным способом. Если работа завершена, дай итог.";
 
 function isExplicitResume(text) {
-  const command = String(text || "").split(RESUME_CONTINUATION_DIRECTIVE, 1)[0].trim();
+  const command = markdownIntent(String(text || "").split(RESUME_CONTINUATION_DIRECTIVE, 1)[0]);
   return /^(?:(?:продолжай|продолжи|возобнови)(?:\s+(?:работу|задачу|выполнение|с\s+места\s+остановки))?|resume(?:\s+(?:work|the task))?|continue(?:\s+from\s+where\s+you\s+left\s+off)?)\s*[.!]?$/iu.test(command);
 }
 
 function userPausedTask(body) {
   const item = body?.input?.findLast?.(entry => isUserMessageItem(entry) &&
     !isUserControlEnvelope(messageContentText(entry.content)) && messageContentText(entry.content).trim());
-  const text = messageContentText(item?.content).trim();
+  const text = markdownIntent(messageContentText(item?.content));
   return /^(?:стоп|остановись|останови\s+работу|поставь\s+на\s+паузу|pause|stop)(?:[.!]|\s+пожалуйста[.!]?)?$/iu.test(text);
 }
 
@@ -4290,15 +4290,19 @@ function selectReviewTools(body, maps) {
   if (relevant.length) body.tools = relevant;
 }
 
-const { TaskLedger, extract: requirementParts, reviewerGone } = require("./task_ledger");
+const { TaskLedger, extract: requirementParts, reviewerGone, markdownIntent } = require("./task_ledger");
 const ledgers = new WeakMap();
 const mainTaskEnabled=()=>!/^(?:0|false|no)$/i.test(process.env.CODEX_MAIN_TASK_RESTORE||"1");
 const mainBindings=new Map();
 
 function mainCommand(text) {
-  if (!text || text.length>320) return null;
-  const [,head,update]=/^([\s\S]*?)(?:[,.;]\s*((?:также|и ещ[её]|дополнительно|also|and also)\s+[\s\S]+))?$/iu.exec(text.trim());
-  const command=head.trim().toLowerCase().replace(/ё/g,"е").replace(/\s+/g," ").replace(/[.!]+$/,"");
+  if (!text || text.length>320 && !/[,.;\n]/.test(text.slice(0,320))) return null;
+  const raw=text.trim().replace(/^(?:[-+*]|\d{1,3}[.)])\s+/,"").replace(/^(\*{1,3}|_{1,3})(?![*_])([^*_\r\n]+)\1$/u,"$2");
+  const extra=/(?:[,.;]|\r?\n)\s*(\S[\s\S]*)$/u.exec(raw);
+  const update=extra && /^(?:также|и ещ[её]|дополнительно|also|and also)(?:\s+|:\s*)\S/iu.test(markdownIntent(extra[1]))?extra[1]:undefined;
+  const head=update?raw.slice(0,extra.index):raw;
+  if (head.length>320) return null;
+  const command=markdownIntent(head).toLowerCase().replace(/ё/g,"е").replace(/\s+/g," ").replace(/[.!]+$/,"");
   const byId=/^(?:продолжай|продолжи|возобнови|resume|continue) (?:задачу|задание|task) #([a-f0-9]{8})$/.exec(command);
   if (byId) return {id:byId[1],update};
   if (/^(?:(?:ну |давай )?(?:закончи|закончим|заверши|доделай|продолжай|продолжи|возобнови|доведи|вернись к) (?:(?:уже|мое|мою|наше|нашу|моему|моей|это|эту|до конца) )*(?:основн|главн|больш|исходн|первоначальн)(?:ое|ую|ому|ой) (?:задачу|задаче|задание|заданию|работу|работе|промт)(?: до конца| полностью)?|(?:resume|finish|continue|complete|return to) (?:(?:the|my|our) )?(?:main|original|big|large|primary) (?:task|assignment|request|project|brief))$/u.test(command)) return {update};
@@ -4440,7 +4444,7 @@ function trackRequirements(body) {
   const last=window.findLast(isUserMessageItem);
   const resuming=last && isExplicitResume(messageContentText(last.content).trim());
   const existingOnly=!ref && !scope.attachment && !(scope.implementation &&
-      (scope.large && briefParts(source).length>=3 || (scope.large || /(?:completely|fully|redesign|overhaul)/i.test(source)) && requirementParts(source).length>=2 || (source.match(/^\s*(?:[-*+]|\d+[.)]|#{1,4})\s+/gm)||[]).length>=2));
+      (scope.large && briefParts(source).length>=3 || (scope.large || /(?:completely|fully|redesign|overhaul)/i.test(source)) && requirementParts(source).length>=2 || (source.match(/^\s*(?:[-*+]|(?:\*{1,3}|_{1,3})?\d+[.)](?:\*{1,3}|_{1,3})?|#{1,6})\s+/gm)||[]).length>=2));
   if (!source || existingOnly && !resuming) return;
   const updates=scope.turn.filter(isUserMessageItem).map(x=>messageContentText(x.content).trim())
     .filter(x=>x && !isUserControlEnvelope(x) && !isExplicitResume(x) && !isTemporaryInterruption(x));
@@ -4690,6 +4694,7 @@ function checkpointProof(snapshot) {
 }
 
 function soloRequest(request) {
+  request=markdownIntent(request);
   return /(?:без (?:суб)?агент|не (?:делегируй|вызывай (?:суб)?агент|используй (?:суб)?агент)|работай (?:сам|один)|work alone|no sub[- ]?agents?|do not delegate)/iu.test(request);
 }
 
@@ -4988,7 +4993,7 @@ function deliveryScope(body) {
   const current = sections.get("CURRENT TASK") || "";
   let request = index >= 0 ? messageContentText(items[index].content).trim()
     : current.match(/^- LATEST USER UPDATE: (.+)$/m)?.[1] || previousCheckpointTask(body);
-  const primary = primaryTaskText(request);
+  const primary = primaryTaskText(markdownIntent(request));
   const replacesPreview = substantiveCorrection(request) && previewRequest(items.slice(0, Math.max(0, index))
     .filter(isUserMessageItem).map(item => messageContentText(item.content).trim())
     .findLast(text => text && !isUserControlEnvelope(text) && !isContinuationOnlyUserUpdate(text)) || previousCheckpointTask(body));

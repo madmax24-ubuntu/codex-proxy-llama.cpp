@@ -751,3 +751,83 @@ test("restoring a saved review closes only its own reviewer and never closes a m
   api.ledgerPolicy(manual,other.body);
   assert.ok(!api.ledgerWait(manual,other.maps));
 });
+
+test("Markdown commands restore the correct task while preserving the original input",()=>{
+  const api=load(),thread="md-restore";
+  const first=restore(api,[rootBrief("синхронизацию"),...edit("resume-before")],thread).ledger;
+  const aside=user("Исправь оформление.");
+  for(const text of ["**Продолжи основное задание**  \n","### __Продолжи основное задание__ ###",
+    "*Продолжи* **основное задание**!", "- **Resume the main task**", "***Resume the main task***",
+    "1. _Finish my original task_", "**Продолжи задачу #"+first.state.key.slice(0,8)+"**"]) {
+    const input=[aside,user(text)],before=structuredClone(input);
+    const {ledger,prepared}=restore(api,input,thread);
+    assert.equal(ledger?.state.key,first.state.key,text);
+    assert.deepEqual(input,before);
+    assert.deepEqual(ledger.state.updates,[]);
+    assert.match(JSON.stringify(prepared.body.input.at(-1)),/REQUIREMENT REGISTER/);
+  }
+  for(const text of ["> **Продолжи основное задание**","\x60Продолжи основное задание\x60",
+    "~~~md\nПродолжи основное задание\n~~~","~~Продолжи основное задание~~",
+    "[Продолжи основное задание](example.md)","**Продолжи основное задание?**",
+    "Пример: **Продолжи основное задание**","**Продолжи основное задание**\nСтоп"]) {
+    assert.ok(!restore(api,[aside,user(text)],thread).ledger?.resume,text);
+  }
+});
+
+test("Markdown follow-ups, limits and cancellations are scoped to user commands",()=>{
+  const api=load(),thread="md-amend";
+  const task=rootBrief("отчёты");
+  const first=restore(api,[task,...edit("stored")],thread).ledger;
+  const update="**И ещё** добавь \x60format_csv\x60 и **JSON**";
+  const cmd=user("**Продолжи основное задание**, "+update);
+  const a=restore(api,[cmd],thread);
+  assert.equal(first.state.key,a.ledger.state.key);
+  assert.deepEqual(a.ledger.state.updates,[update]);
+  const b=restore(load(),[cmd,user("**Продолжай**"),user("- **Отмени пункт R2**")],thread);
+  assert.equal(b.ledger.state.key,first.state.key);
+  assert.equal(b.ledger.state.items[1].status,"cancelled");
+  assert.equal(b.ledger.state.updates.length,2);
+  assert.equal(restore(api,[task,user("## **Стоп**")],thread).ledger,undefined);
+  assert.ok(!restore(api,[task,user("**И ещё** без **субагентов**")],thread).ledger.spawn);
+  const limits=restore(api,[rootBrief("лимиты"),user("**Не коммить**")],"md-limits");
+  assert.ok(limits.ledger.state.updates.includes("**Не коммить**"));
+  assert.equal(restore(api,[user("**Только проверь** приложение\n- Добавь отчёт\n- Исправь график")],"md-audit").ledger,undefined);
+});
+
+test("Markdown briefs keep fenced examples and inline code intact across extraction and restart",()=>{
+  const ticks="\x60\x60\x60";
+  const example=[ticks+"\x60md","## Example","- **Resume the main task**",ticks,"## Another heading","1. Fake",ticks+"\x60"].join("\n");
+  const sections=["**1. Загрузка**\n- Загрузи файл \x60a; B.js\x60\n"+example,"__2. Проверка__\n- Проверь результат\n~~~text\n- Cancel R1\n~~~"];
+  const file=path.join(root,"attachments","md-id","spec.md");
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  fs.writeFileSync(file,sections.join("\n\n"));
+  const spec={identity:"md-file",source:attached(file),home:root};
+  const open=()=>new TaskLedger(root,"md-file").open(spec);
+  const l=open();
+  assert.deepEqual(l.state.items.map(r=>r.body),sections);
+  assert.ok(l.state.items.every(r=>r.status==="open"));
+  fs.unlinkSync(file);
+  assert.equal(open().state.original,sections.join("\n\n"));
+  assert.ok(open().audit().includes(example));
+  const {extract}=require("../task_ledger");
+  assert.equal(extract("## First\n"+example+"\n## Second\nTest").length,2);
+  assert.equal(extract("**1.** Build\n**2.** Run\n**3.** Test").length,3);
+  assert.deepEqual(extract("Исправь \x60a; B.js\x60, добавь тесты"),["Исправь \x60a; B.js\x60","добавь тесты"]);
+});
+
+test("long Markdown amendments retain code and stay with the selected task across compaction",()=>{
+  const api=load(),thread="md-long";
+  const first=restore(api,[rootBrief("синхронизацию")],thread).ledger;
+  const update="## Дополнительно\n\n"+Array.from({length:15},(_,i)=>"- **Проверь** \x60column_"+i+"\x60").join("\n");
+  const input=[user("**Продолжи основное задание**\n\n"+update)];
+  const {ledger,b}=restore(api,input,thread);
+  assert.equal(ledger.state.key,first.state.key);
+  assert.deepEqual(ledger.state.updates,[update]);
+  const cont=api.buildCompactionContinuity(b);
+  cont.register={key:first.state.key,outline:ledger.outline()};
+  const summary=api.buildCompactionRecoverySummary(b,cont);
+  const resumed=restore(load(),[user(summary),user("**Продолжай**")],thread);
+  assert.equal(resumed.ledger.state.key,first.state.key);
+  assert.ok(resumed.ledger.audit().includes("\x60column_14\x60"));
+  assert.deepEqual(resumed.ledger.state.updates,[update]);
+});
