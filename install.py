@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 MARKER = "generated_by_codex_proxy_llama_cpp"
 
 

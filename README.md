@@ -317,6 +317,15 @@ node set_context_size.js --status
 
 See the generated `env.cmd` or `env.sh` for the complete selected profile.
 
+## What's new in v2.2.1
+
+- The agent keeps subitems with their numbered sections. A short `Continue` recovers the active checklist even when the follow-up alone would not start one.
+- When a reviewer finishes, the proxy uses the native `close_agent` tool to release it. It then directs the model to address unresolved findings. Follow-up review covers open items and checks affected by changes.
+- Verified progress renews the retry budget. Repeated edits alone do not. A fresh check after a fix can unlock another review.
+- Reviewers can use tests, logs or direct observations to verify a resource switch. An explicit runtime failure keeps the requirement open.
+
+Tested on Windows with Codex core `0.177.1` and portable extension `openai.chatgpt-26.825.51511`. Compatibility with other versions is not guaranteed.
+
 ## What's new in v2.2.0
 
 - Multi-part Russian and English briefs get a numbered checklist. The agent tracks pasted text attachments, amendments, cancellations and pending checks across compactions and restarts.
